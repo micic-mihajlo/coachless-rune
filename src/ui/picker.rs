@@ -135,7 +135,8 @@ fn tile(c: &Ctx, champ: &ChampMeta, on: bool, mode: PickerMode) -> El {
         text(&champ.name)
             .font(ty::SMALL)
             .color(if on { p.text } else { p.muted })
-            .truncate(),
+            .truncate()
+            .help_when_truncated(&champ.name),
     )
 }
 

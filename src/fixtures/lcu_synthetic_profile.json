@@ -1,0 +1,21 @@
+{
+  "summoner": {
+    "gameName": "Synthetic Player",
+    "tagLine": "TEST",
+    "puuid": "synthetic-puuid",
+    "profileIconId": 29,
+    "summonerLevel": 214
+  },
+  "mastery": [
+    { "championId": 254, "championLevel": 5, "championPoints": 31000 },
+    { "championId": 103, "championLevel": 12, "championPoints": 140250 },
+    { "championLevel": 7, "championPoints": 90000 },
+    { "championId": 86 }
+  ],
+  "ranked": {
+    "queueMap": {
+      "RANKED_SOLO_5x5": { "queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "division": "II", "leaguePoints": 43 },
+      "RANKED_FLEX_SR": { "queueType": "RANKED_FLEX_SR", "tier": "GOLD", "division": "I", "leaguePoints": 12 }
+    }
+  }
+}

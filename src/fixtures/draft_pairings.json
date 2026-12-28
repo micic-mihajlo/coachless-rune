@@ -1,0 +1,75 @@
+{
+  "jax": {
+    "matchups": [
+      {"championId":2,"role":0,"tier":2,"winrate":49.81,"occurrence":6201},
+      {"championId":6,"role":0,"tier":4,"winrate":45.44,"occurrence":2444},
+      {"championId":53,"role":0,"tier":2,"winrate":56.25,"occurrence":16},
+      {"championId":54,"role":0,"tier":4,"winrate":47.08,"occurrence":6874},
+      {"championId":58,"role":0,"tier":2,"winrate":49.76,"occurrence":6376},
+      {"championId":86,"role":0,"tier":4,"winrate":44.79,"occurrence":14638},
+      {"championId":114,"role":0,"tier":2,"winrate":49.04,"occurrence":6469},
+      {"championId":122,"role":0,"tier":1,"winrate":51.53,"occurrence":8452},
+      {"championId":266,"role":0,"tier":2,"winrate":50,"occurrence":7231},
+      {"championId":888,"role":0,"tier":2,"winrate":0,"occurrence":2},
+      {"championId":902,"role":0,"tier":2,"winrate":100,"occurrence":4}
+    ],
+    "synergies": [
+      {"championId":15,"role":4,"tier":2,"winrate":0,"occurrence":1},
+      {"championId":64,"role":1,"tier":4,"winrate":47.76,"occurrence":17430},
+      {"championId":103,"role":1,"tier":2,"winrate":33.33,"occurrence":3},
+      {"championId":103,"role":2,"tier":1,"winrate":51.07,"occurrence":13139},
+      {"championId":103,"role":3,"tier":3,"winrate":43.81,"occurrence":104},
+      {"championId":103,"role":4,"tier":3,"winrate":42.25,"occurrence":143},
+      {"championId":412,"role":1,"tier":2,"winrate":50,"occurrence":4},
+      {"championId":412,"role":2,"tier":2,"winrate":40,"occurrence":15},
+      {"championId":412,"role":3,"tier":2,"winrate":14.29,"occurrence":7},
+      {"championId":412,"role":4,"tier":2,"winrate":50.88,"occurrence":15955}
+    ]
+  },
+  "darius": {
+    "matchups": [
+      {"championId":2,"role":0,"tier":1,"winrate":51.59,"occurrence":4524},
+      {"championId":6,"role":0,"tier":3,"winrate":48.46,"occurrence":3267},
+      {"championId":24,"role":0,"tier":3,"winrate":48.49,"occurrence":8442},
+      {"championId":53,"role":0,"tier":1,"winrate":69.7,"occurrence":33},
+      {"championId":54,"role":0,"tier":3,"winrate":48.71,"occurrence":7226},
+      {"championId":58,"role":0,"tier":2,"winrate":49.3,"occurrence":7813},
+      {"championId":86,"role":0,"tier":0,"winrate":52.2,"occurrence":14619},
+      {"championId":114,"role":0,"tier":2,"winrate":49.61,"occurrence":6415},
+      {"championId":266,"role":0,"tier":2,"winrate":49.96,"occurrence":9595},
+      {"championId":888,"role":0,"tier":2,"winrate":50,"occurrence":2},
+      {"championId":902,"role":0,"tier":2,"winrate":100,"occurrence":3}
+    ],
+    "synergies": [
+      {"championId":64,"role":1,"tier":2,"winrate":48.99,"occurrence":14725},
+      {"championId":412,"role":1,"tier":2,"winrate":28.57,"occurrence":7},
+      {"championId":412,"role":2,"tier":2,"winrate":50,"occurrence":20},
+      {"championId":412,"role":3,"tier":2,"winrate":25,"occurrence":12},
+      {"championId":412,"role":4,"tier":2,"winrate":50.79,"occurrence":17481}
+    ]
+  },
+  "lee_sin": {
+    "matchups": [
+      {"championId":2,"role":1,"tier":2,"winrate":48.68,"occurrence":836},
+      {"championId":6,"role":1,"tier":0,"winrate":71.93,"occurrence":57},
+      {"championId":24,"role":1,"tier":3,"winrate":48.41,"occurrence":1636},
+      {"championId":53,"role":1,"tier":2,"winrate":77.78,"occurrence":9},
+      {"championId":54,"role":1,"tier":1,"winrate":51.68,"occurrence":1780},
+      {"championId":58,"role":1,"tier":2,"winrate":70,"occurrence":10},
+      {"championId":86,"role":1,"tier":0,"winrate":65.38,"occurrence":129},
+      {"championId":114,"role":1,"tier":2,"winrate":60,"occurrence":10},
+      {"championId":122,"role":1,"tier":4,"winrate":45.37,"occurrence":1718},
+      {"championId":266,"role":1,"tier":2,"winrate":49.85,"occurrence":2638}
+    ],
+    "synergies": [
+      {"championId":24,"role":0,"tier":4,"winrate":47.77,"occurrence":17463},
+      {"championId":24,"role":2,"tier":2,"winrate":48.94,"occurrence":237},
+      {"championId":24,"role":3,"tier":2,"winrate":50,"occurrence":38},
+      {"championId":24,"role":4,"tier":2,"winrate":47.45,"occurrence":317},
+      {"championId":122,"role":0,"tier":2,"winrate":48.99,"occurrence":14777},
+      {"championId":122,"role":2,"tier":2,"winrate":47.31,"occurrence":168},
+      {"championId":122,"role":3,"tier":2,"winrate":40.43,"occurrence":47},
+      {"championId":122,"role":4,"tier":3,"winrate":42.97,"occurrence":125}
+    ]
+  }
+}

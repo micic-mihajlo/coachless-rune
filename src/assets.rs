@@ -32,6 +32,11 @@ const DDRAGON_CDN: &str = "https://ddragon.leagueoflegends.com/cdn";
 const CDRAGON_GAME_ASSETS: &str =
     "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1";
 
+/// Coachless's own images: player pictures and the minimap.
+pub const COACHLESS_CDN: &str = "https://cdn.coachless.gg/";
+/// Coachless's static Worlds files, team logos among them.
+pub const WORLDS_DATA: &str = "https://coachless.gg/worlds-data/";
+
 static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -176,6 +181,8 @@ pub enum AssetKey {
     ItemIcon { dd_ver: String, item_id: i64 },
     RuneIcon { icon_path: String },
     SummonerSpellIcon { dd_ver: String, key: String },
+    /// An address Coachless sent. Only its own image hosts are ever contacted.
+    Coachless { url: String },
 }
 
 impl AssetKey {
@@ -222,6 +229,10 @@ impl AssetKey {
                 }
                 vec![summoner_spell_url(dd_ver, key)]
             }
+            AssetKey::Coachless { url } => {
+                let own = [COACHLESS_CDN, WORLDS_DATA].iter().any(|host| url.starts_with(host));
+                if own { vec![url.clone()] } else { Vec::new() }
+            }
         }
     }
 
@@ -256,6 +267,15 @@ impl AssetKey {
                 .join(sanitize_segment(effective_dd_ver(dd_ver)))
                 .join("spell")
                 .join(format!("{}.png", sanitize_segment(key.trim_end_matches(".png")))),
+            // The hash keeps files with the same name in different folders apart.
+            AssetKey::Coachless { url } => {
+                let hash: String = self.image_id()[..8].iter().map(|b| format!("{b:02x}")).collect();
+                let file: String = sanitize_segment(url.rsplit('/').next().unwrap_or_default())
+                    .chars()
+                    .take(64)
+                    .collect();
+                PathBuf::from("coachless").join(format!("{hash}-{file}"))
+            }
         }
     }
 
@@ -284,6 +304,7 @@ impl AssetKey {
             AssetKey::SummonerSpellIcon { dd_ver, key } => {
                 format!("spell:{}:{key}", effective_dd_ver(dd_ver))
             }
+            AssetKey::Coachless { url } => format!("coachless:{url}"),
         }
     }
 }
@@ -662,6 +683,11 @@ impl AssetStore {
         })
     }
 
+    /// A team logo, player picture or map from Coachless. `None` for any other address.
+    pub fn coachless_image(&self, url: &str) -> Option<Image> {
+        self.get(AssetKey::Coachless { url: url.to_string() })
+    }
+
     /// Forgets failed downloads so the next frame asks for them again.
     pub fn retry_failed(&self) {
         self.inner
@@ -976,6 +1002,21 @@ mod tests {
         let rel = evil_rune.relative_cache_path();
         assert!(!rel.components().any(|c| c.as_os_str() == ".."));
         assert!(rel.starts_with("img"));
+    }
+
+    #[test]
+    fn coachless_images_come_only_from_coachless_and_stay_in_the_cache() {
+        let key = |url: &str| AssetKey::Coachless { url: url.into() };
+        assert_eq!(key("https://cdn.coachless.gg/a/b.png").urls(), ["https://cdn.coachless.gg/a/b.png"]);
+        assert_eq!(key("https://coachless.gg/worlds-data/logos/t1.png").urls().len(), 1);
+        for other in ["", "http://cdn.coachless.gg/a.png", "https://cdn.coachless.gg.evil.com/a.png", "https://coachless.gg/a.png"] {
+            assert!(key(other).urls().is_empty(), "{other}");
+        }
+        let path = |url: &str| key(url).relative_cache_path();
+        assert_ne!(path("https://cdn.coachless.gg/a/x.png"), path("https://cdn.coachless.gg/b/x.png"));
+        let evil = path("https://cdn.coachless.gg/..\\..\\x.png?y=C:");
+        assert_eq!(evil.components().count(), 2);
+        assert!(evil.starts_with("coachless"));
     }
 
     #[test]

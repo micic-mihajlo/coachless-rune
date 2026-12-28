@@ -30,7 +30,7 @@ pub fn remember(list: &mut Vec<Recent>, name: &str, key: &str, role: Role) {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(default_cache_dir().parent()?.join("recent.json"))
+    Some(default_cache_dir().parent()?.join(if cfg!(debug_assertions) { "recent.debug.json" } else { "recent.json" }))
 }
 
 pub fn load() -> Vec<Recent> {

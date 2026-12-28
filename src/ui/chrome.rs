@@ -9,37 +9,63 @@ use super::parts::Ctx;
 use super::theme::{button, pressable, segment, segments, selection_pill, ty};
 use super::{Menu, PickerMode, State, Tab, Toast, change_filters, open_account, open_picker, open_tab};
 use crate::assets::{icons, ui_icon_el};
-use crate::coachless::RankBracket;
+use crate::coachless::{RankBracket, RankTier};
 
 pub const TITLEBAR_H: f32 = 52.0;
 /// Patches listed in the menu. Older ones describe a different game.
 const PATCHES_SHOWN: usize = 8;
 
+/// Window widths from which the titlebar has room for the search field, and then for the app's
+/// name too. Both allow for the longest patch and rank labels.
+const SEARCH_FIELD_FROM: f32 = 1260.0;
+const NAME_FROM: f32 = 1440.0;
+
+/// The titlebar tab a screen belongs to.
+fn nav_tab(tab: Tab) -> Tab {
+    match tab {
+        Tab::Roulette => Tab::TierList,
+        Tab::Saved => Tab::Builds,
+        other => other,
+    }
+}
+
 pub fn titlebar(c: &Ctx, trailing: f32) -> El {
     let (s, p) = (c.s, &c.p);
-    let nav = row().gap(2.0).children(Tab::ALL.map(|tab| {
-        let active = s.tab == tab;
+    let named = c.w >= NAME_FROM;
+    let (nav_pad, filter_pad) = match (c.compact(), named) {
+        (true, _) => (8.0, 8.0),
+        (_, false) => (10.0, 10.0),
+        (_, true) => (12.0, 10.0),
+    };
+    let nav = row().gap(2.0).children(Tab::NAV.iter().enumerate().map(|(index, &tab)| {
+        let active = nav_tab(s.tab) == tab;
         let mut item = el()
             .key(format!("nav-{}", tab.label()))
             .h(32.0)
-            .px(12.0)
+            .px(nav_pad)
             .radius(9.0)
             .center();
         if active {
             item = item.child(selection_pill("nav", 9.0, Color::srgba(0xFFFFFF1A)));
         }
         let live = tab == Tab::ChampSelect && s.lcu.in_champ_select;
-        pressable(item, p, move |s: &mut State| open_tab(s, tab)).checked(active).child(
-            row()
-                .items_center()
-                .gap(7.0)
-                .child(
-                    text(tab.label())
-                        .font(ty::LABEL_STRONG)
-                        .color(if active { p.text } else { p.muted }),
-                )
-                .children(live.then(|| el().size(6.0, 6.0).radius(3.0).fill(p.good))),
-        )
+        let short = if c.compact() && tab == Tab::ChampSelect { "Draft" } else { tab.label() };
+        pressable(item, p, move |s: &mut State| open_tab(s, tab))
+            .checked(active)
+            .label(if live { "Champ select, in progress" } else { tab.label() })
+            .help(tab.label())
+            .help_keys(["Ctrl".to_string(), (index + 1).to_string()])
+            .child(
+                row()
+                    .items_center()
+                    .gap(7.0)
+                    .child(
+                        text(short)
+                            .font(ty::LABEL_STRONG)
+                            .color(if active { p.text } else { p.muted }),
+                    )
+                    .children(live.then(|| el().size(6.0, 6.0).radius(3.0).fill(p.good))),
+            )
     }));
 
     let mut search = row()
@@ -51,21 +77,24 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
         .radius(9.0)
         .fill(Color::srgba(0xFFFFFF0F))
         .child(ui_icon_el(&icons::SEARCH, 14.0, p.muted));
-    if !c.compact() {
+    if c.w >= SEARCH_FIELD_FROM {
         search = search
-            .w(210.0)
+            .w(if named { 210.0 } else { 176.0 })
             .child(text("Find a champion").font(ty::LABEL).color(p.muted).grow(1.0))
             .child(text("/").font(ty::LABEL).color(p.faint));
     }
     let search = pressable(search, p, |s: &mut State| open_picker(s, PickerMode::Champion))
-        .label("Find a champion");
+        .label("Find a champion")
+        .help("Find a champion")
+        .help_keys(["/"]);
 
-    let filter = |key: &str, label: String, menu: Menu| {
+    let filter = |key: &str, name: &str, label: &str, menu: Menu| {
         pressable(
-            row().key(key).h(32.0).px(10.0).gap(5.0).items_center().radius(9.0),
+            row().key(key).h(32.0).px(filter_pad).gap(5.0).items_center().radius(9.0),
             p,
             move |s: &mut State| s.menu = Some(menu),
         )
+        .label(format!("{name}: {label}"))
         .expanded(s.menu == Some(menu))
         .child(text(label).font(ty::LABEL_STRONG).color(p.text))
         .child(ui_icon_el(&icons::CHEVRON_DOWN, 12.0, p.faint))
@@ -74,12 +103,16 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
         .dd
         .as_ref()
         .map_or_else(|| "Patch".into(), |d| d.patch_label(s.scope));
+    let rank = match s.rank.label() {
+        "Custom ranks" if c.compact() => "Custom",
+        label => label,
+    };
     let account = match s.account.email() {
         Some(email) => pressable(el().key("open-account").size(32.0, 32.0).radius(16.0).center(), p, open_account)
             .label("Your Coachless account")
             .help(email)
             .child(avatar(email, 26.0, p)),
-        None => pressable(row().key("open-account").h(32.0).px(10.0).items_center().radius(9.0), p, open_account)
+        None => pressable(row().key("open-account").h(32.0).px(filter_pad).items_center().radius(9.0), p, open_account)
             .child(text("Sign in").font(ty::LABEL_STRONG).color(p.text)),
     };
 
@@ -89,10 +122,10 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
         .h(TITLEBAR_H)
         .pl(18.0)
         .pr(trailing.max(12.0))
-        .gap(if c.compact() { 12.0 } else { 20.0 })
+        .gap(if c.compact() { 12.0 } else { 16.0 })
         .items_center()
         // Splash art shows through more strongly than table rows scrolling underneath.
-        .fill(p.bg.alpha(if matches!(s.tab, Tab::Home | Tab::TierList) { 0.7 } else { 0.55 }))
+        .fill(p.bg.alpha(if matches!(s.tab, Tab::Builds | Tab::Roulette | Tab::ChampSelect) { 0.55 } else { 0.7 }))
         .backdrop_blur(24.0)
         .window_drag()
         .child(
@@ -104,7 +137,7 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
                         .child(ui_icon_el(&icons::MARK, 20.0, p.text))
                         .child(ui_icon_el(&icons::MARK_FACET, 20.0, p.tint).absolute(0.0, 0.0)),
                 )
-                .children((!c.compact()).then(|| text("Coachless").font(ty::HEADING).color(p.text))),
+                .children(named.then(|| text("Coachless").font(ty::HEADING).color(p.text))),
         )
         .child(nav)
         .child(el().grow(1.0))
@@ -114,8 +147,8 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
                 .gap(4.0)
                 // Home has its own, larger search.
                 .children((s.tab != Tab::Home).then_some(search))
-                .child(filter("patch-menu", patch, Menu::Patch))
-                .child(filter("rank-menu", s.rank.label().into(), Menu::Rank))
+                .child(filter("patch-menu", "Patch", &patch, Menu::Patch))
+                .child(filter("rank-menu", "Rank", rank, Menu::Rank))
                 .child(account),
         )
 }
@@ -123,7 +156,7 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
 pub fn menu(c: &Ctx, which: Menu) -> El {
     let (anchor, w, body) = match which {
         Menu::Patch => ("patch-menu", 268.0, patch_menu(c)),
-        Menu::Rank => ("rank-menu", 180.0, rank_menu(c)),
+        Menu::Rank => ("rank-menu", 200.0, rank_menu(c)),
     };
     body.key("menu")
         .role("menu")
@@ -162,13 +195,35 @@ fn menu_row(c: &Ctx, key: String, label: &str, detail: Option<String>, on: bool,
     .child(ui_icon_el(&icons::CHECK, 14.0, if on { p.text } else { Color::TRANSPARENT }))
 }
 
+fn set_rank(s: &mut State, rank: RankBracket) {
+    if s.rank != rank {
+        change_filters(s, |s| s.rank = rank);
+    }
+}
+
+/// The usual ranges, then single ranks to add or remove. Those leave the menu open, because
+/// choosing several takes several presses.
 fn rank_menu(c: &Ctx) -> El {
-    col().children(RankBracket::ALL_OPTS.map(|rank| {
-        menu_row(c, format!("rank-{}", rank.label()), rank.label(), None, c.s.rank == rank, move |s| {
-            s.menu = None;
-            change_filters(s, |s| s.rank = rank);
-        })
-    }))
+    let (current, p) = (c.s.rank, &c.p);
+    col()
+        .children(RankBracket::ALL_OPTS.map(|rank| {
+            menu_row(c, format!("rank-{}", rank.label()), rank.label(), None, current == rank, move |s| {
+                s.menu = None;
+                set_rank(s, rank);
+            })
+            .role("menuitemradio")
+            .checked(current == rank)
+        }))
+        .child(el().w_full().h(1.0).my(6.0).fill(p.line))
+        .child(el().px(10.0).py(6.0).child(text("Choose ranks").font(ty::LABEL).color(p.faint)))
+        .children(RankTier::ALL.map(|tier| {
+            let on = current.includes(tier);
+            menu_row(c, format!("tier-{}", tier.label()), tier.label(), None, on, move |s| {
+                set_rank(s, s.rank.toggled(tier));
+            })
+            .role("menuitemcheckbox")
+            .checked(on)
+        }))
 }
 
 fn patch_menu(c: &Ctx) -> El {

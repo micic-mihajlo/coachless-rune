@@ -2,9 +2,9 @@
 
 use rune::{Align, Color, El, Image, SurfaceFit, el, text};
 
-use super::State;
-use super::theme::{Palette, games, initials, segment, segments, ty, wpa};
-use crate::assets::{ready_pixels, role_icon_el};
+use super::theme::{Palette, button, games, initials, segment, segments, ty, wpa};
+use super::{Load, State, refresh, request_meta};
+use crate::assets::{icons, ready_pixels, role_icon_el};
 use crate::coachless::{Role, Stat};
 
 /// Window width below which layouts tighten.
@@ -26,9 +26,11 @@ impl Ctx<'_> {
         if self.compact() { 24.0 } else { 36.0 }
     }
 
-    /// Width available to page content.
+    /// Width available to page content. The cap grows on very wide windows, so a maximised
+    /// window isn't mostly margin.
     pub fn content_w(&self) -> f32 {
-        (self.w - 2.0 * self.gutter()).min(1320.0)
+        let cap = 1320.0 + ((self.w - 1720.0) * 0.4).clamp(0.0, 320.0);
+        (self.w - 2.0 * self.gutter()).min(cap)
     }
 
     /// Centres page content and caps its width on large monitors.
@@ -36,6 +38,23 @@ impl Ctx<'_> {
         el().w_full()
             .justify_center()
             .child(content.w(self.content_w()))
+    }
+
+    /// Whether the tier list or roulette is on its way, including the patch data it waits for.
+    pub fn list_loading(&self) -> bool {
+        self.s.list_load == Load::Loading || (self.s.dd.is_none() && self.s.build_error.is_none())
+    }
+
+    /// Why the tier list or roulette couldn't load.
+    pub fn list_error(&self) -> Option<&str> {
+        let s = self.s;
+        s.list_error.as_deref().or(s.build_error.as_deref().filter(|_| s.dd.is_none()))
+    }
+
+    pub fn retry_list(&self) -> El {
+        button("retry", Some(&icons::REFRESH), "Try again", &self.p, |s: &mut State| {
+            if s.dd.is_some() { refresh(s) } else { request_meta(s) }
+        })
     }
 
     fn art(&self, image: Option<Image>, name: &str, w: f32, h: f32, radius: f32) -> El {
@@ -87,6 +106,8 @@ impl Ctx<'_> {
     pub fn loading_art(&self, key: &str, name: &str, w: f32, h: f32, radius: f32) -> El {
         // Riot bakes a dark frame into this art, so it's drawn oversized and the frame cropped.
         const FRAME: f32 = 0.045;
+        // Shorter frames lose the feet, never the face. These three have theirs low in the art.
+        let anchor = if matches!(key, "KogMaw" | "Gnar" | "Zac") { Align::End } else { Align::Start };
         let mut frame = el()
             .size(w, h)
             .radius(radius)
@@ -99,8 +120,7 @@ impl Ctx<'_> {
             frame = frame.child(
                 el().pin(Some(x), Some(y), Some(x), Some(y))
                     .pixels_fit(px, SurfaceFit::Fill)
-                    // Shorter frames lose the feet, never the face.
-                    .surface_anchor(Align::Center, Align::Start),
+                    .surface_anchor(Align::Center, anchor),
             );
         }
         frame

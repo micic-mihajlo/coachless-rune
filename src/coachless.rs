@@ -76,14 +76,64 @@ impl Role {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A rank players can filter by on its own. Coachless has almost no games below Gold and counts
+/// everything from Master up as one rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RankTier {
+    Gold,
+    Platinum,
+    Emerald,
+    Diamond,
+    Master,
+}
+
+impl RankTier {
+    pub const ALL: [RankTier; 5] =
+        [RankTier::Gold, RankTier::Platinum, RankTier::Emerald, RankTier::Diamond, RankTier::Master];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RankTier::Gold => "Gold",
+            RankTier::Platinum => "Platinum",
+            RankTier::Emerald => "Emerald",
+            RankTier::Diamond => "Diamond",
+            RankTier::Master => "Master+",
+        }
+    }
+
+    fn api_ids(self) -> &'static [i64] {
+        match self {
+            RankTier::Gold => &[3],
+            RankTier::Platinum => &[4],
+            RankTier::Emerald => &[5],
+            RankTier::Diamond => &[6],
+            RankTier::Master => &[7, 8, 9],
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Ranks picked one by one: never empty and never equal to a preset, because only
+/// [`RankBracket::toggled`] makes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RankSet(u8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RankBracket {
     EmeraldPlus,
     DiamondPlus,
     All,
+    Custom(RankSet),
 }
 
 impl RankBracket {
+    const EMERALD_PLUS: u8 = 0b11100;
+    const DIAMOND_PLUS: u8 = 0b11000;
+    const EVERY: u8 = 0b11111;
+
     pub const ALL_OPTS: [RankBracket; 3] = [
         RankBracket::EmeraldPlus,
         RankBracket::DiamondPlus,
@@ -94,7 +144,36 @@ impl RankBracket {
         match self {
             RankBracket::EmeraldPlus => "Emerald+",
             RankBracket::DiamondPlus => "Diamond+",
-            RankBracket::All => "All Ranks",
+            RankBracket::All => "All ranks",
+            RankBracket::Custom(set) => RankTier::ALL
+                .into_iter()
+                .find(|tier| tier.bit() == set.0)
+                .map_or("Custom ranks", RankTier::label),
+        }
+    }
+
+    fn bits(self) -> u8 {
+        match self {
+            RankBracket::EmeraldPlus => Self::EMERALD_PLUS,
+            RankBracket::DiamondPlus => Self::DIAMOND_PLUS,
+            RankBracket::All => Self::EVERY,
+            RankBracket::Custom(set) => set.0,
+        }
+    }
+
+    pub fn includes(self, tier: RankTier) -> bool {
+        self.bits() & tier.bit() != 0
+    }
+
+    /// Adds or removes one rank. The last one can't be removed, and a set that matches a preset
+    /// becomes that preset.
+    pub fn toggled(self, tier: RankTier) -> Self {
+        match self.bits() ^ tier.bit() {
+            0 => self,
+            Self::EMERALD_PLUS => RankBracket::EmeraldPlus,
+            Self::DIAMOND_PLUS => RankBracket::DiamondPlus,
+            Self::EVERY => RankBracket::All,
+            bits => RankBracket::Custom(RankSet(bits)),
         }
     }
 
@@ -103,6 +182,12 @@ impl RankBracket {
             RankBracket::EmeraldPlus => vec![5, 6, 7, 8, 9],
             RankBracket::DiamondPlus => vec![6, 7, 8, 9],
             RankBracket::All => vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            RankBracket::Custom(_) => RankTier::ALL
+                .into_iter()
+                .filter(|&tier| self.includes(tier))
+                .flat_map(RankTier::api_ids)
+                .copied()
+                .collect(),
         }
     }
 }
@@ -774,6 +859,20 @@ mod tests {
         let void_champs = dd.search_champions("void", None);
         assert!(void_champs.iter().any(|c| c.name == "Cho'Gath"));
         assert!(void_champs.iter().any(|c| c.name == "Vel'Koz"));
+    }
+
+    #[test]
+    fn rank_sets_become_presets_and_are_never_empty() {
+        let platinum_up = RankBracket::EmeraldPlus.toggled(RankTier::Platinum);
+        assert_eq!(platinum_up.label(), "Custom ranks");
+        assert_eq!(platinum_up.tiers(), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(platinum_up.toggled(RankTier::Platinum), RankBracket::EmeraldPlus);
+        assert_eq!(platinum_up.toggled(RankTier::Gold), RankBracket::All);
+        assert_eq!(RankBracket::EmeraldPlus.toggled(RankTier::Emerald), RankBracket::DiamondPlus);
+
+        let master = RankBracket::DiamondPlus.toggled(RankTier::Diamond);
+        assert_eq!((master.label(), master.tiers()), ("Master+", vec![7, 8, 9]));
+        assert_eq!(master.toggled(RankTier::Master), master);
     }
 
     #[test]

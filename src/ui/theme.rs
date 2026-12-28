@@ -148,6 +148,23 @@ pub fn icon_button<M>(
     .child(ui_icon_el(icon, 16.0, p.muted))
 }
 
+/// A small text button for a secondary way onwards, such as a list's "See all".
+pub fn quiet_button<M>(
+    key: &str,
+    icon: Option<El>,
+    label: &str,
+    p: &Palette,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    pressable(
+        row().key(key).h(28.0).px(8.0).gap(4.0).items_center().shrink_by(0.0).radius(8.0),
+        p,
+        on_press,
+    )
+    .children(icon)
+    .child(text(label).font(ty::LABEL_STRONG).color(p.muted))
+}
+
 /// A selected pill that glides between the options of one control.
 pub fn selection_pill(group: &str, radius: f32, fill: Color) -> El {
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

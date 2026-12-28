@@ -12,14 +12,19 @@ Live [Coachless.gg](https://coachless.gg) Win Probability Added (WPA) data, Riot
 - **Compare**: two builds side by side, for one champion or across champions, roles and patches.
 - **Tier list**: every champion and role with enough games, sortable by win rate, pick rate, ban rate or games.
 - **Roulette**: spin through picks that win but almost nobody plays.
-- **Champ select**: follows your draft, lane opponent and build while its tab is open. Choose an enemy to set the matchup.
+- **Champ select**: who to ban, what to pick and how to play it. Picks are ranked by estimated win rate from lane strength, matchup, teammates and your own mastery, each with its reasons. Enemy roles are worked out from where each champion is usually played, and you can override your lane opponent. It never picks or bans for you.
+- **Matchups**: the hardest and easiest lanes, and the best teammates by role, for any champion.
+- **Stats**: items, runes, summoner spells and skill orders by WPA, for one champion or all of them. An item shows when it's worth buying: behind or ahead, and against which kind of team.
+- **Review**: your recent games from the League client, with what went right and wrong, the gold lead and your items against the best choices. Sign in with a linked Riot account to add win probability.
+- **Pro play**: every Worlds game with a win probability replay, and the Coachless 100 games leaderboard.
+- **My builds**: save, edit and import your own builds. They stay on this PC, and need no account.
 - **Patches**: any recent patch, or the last two or three combined (Pro).
 - **Tray**: closing the window keeps the app in the system tray. Quit from the tray menu.
 
 | Shortcut | Action |
 | --- | --- |
 | `/` or `Ctrl+K` | Find a champion (arrows and `Enter` to choose) |
-| `Ctrl+1` to `Ctrl+5` | Home, Builds, Tier list, Roulette, Champ select |
+| `Ctrl+1` to `Ctrl+7` | Home, Builds, Tier list, Stats, Champ select, Review, Pro play |
 | `Esc` | Close a dialog or menu |
 
 ## Quick Start
@@ -70,12 +75,14 @@ cargo run -- --snap live.png --realtime --at 6 --size 1280x820 --scale 2
 - `src/account.rs`: Coachless sign-in and token refresh
 - `src/recent.rs`: recently opened champions
 - `src/api.rs`: Coachless.gg and Data Dragon client
-- `src/lcu.rs`: League client (draft state, rune and spell import)
+- `src/lcu.rs`: League client (draft state, mastery, rune and spell import)
+- `src/draft.rs`, `src/pairings.rs`: pick and ban advice, enemy roles, matchup and teammate data
+- `src/explore.rs`, `review.rs`, `proplay.rs`, `saved.rs`: data for the Stats, Review, Pro play and My builds screens
 - `src/assets.rs`: Riot image cache, champion tint, vector icons
 - `src/scenes.rs`, `src/fixtures/`: recorded data for snapshots and tests
 - `src/ui/mod.rs`: state, actions, background workers
 - `src/ui/theme.rs`, `parts.rs`, `chrome.rs`: design system, artwork, titlebar and menus
-- `src/ui/home.rs`, `builds.rs`, `compare.rs`, `tierlist.rs`, `roulette.rs`, `lcu_view.rs`, `picker.rs`, `account.rs`: screens
+- `src/ui/`: one file per screen, such as `home.rs`, `builds.rs`, `draft.rs` and `review.rs`
 
 ## License
 

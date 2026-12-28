@@ -8,9 +8,8 @@ use rune::TextEdit;
 use crate::account::Account;
 use crate::api::{parse_builds, parse_metadata, parse_slot, parse_tier_list};
 use crate::coachless::{BuildReport, DDragonData, FunBuildEntry, Pro, RecommendedBuild, Role, Slot};
-use crate::lcu::{DraftSlot, LcuState};
 use crate::recent::remember;
-use crate::ui::{Load, Menu, PickerMode, SignIn, State, Tab, open_picker, toggle_compare};
+use crate::ui::{self, Load, Menu, PickerMode, SignIn, State, Tab, open_picker, toggle_compare};
 
 pub const ALL: &[(&str, fn(&mut State))] = &[
     ("home", home),
@@ -29,6 +28,26 @@ pub const ALL: &[(&str, fn(&mut State))] = &[
     ("no-champion", no_champion),
     ("empty", empty_role),
     ("error", error),
+    ("matchups", ui::matchups::scene),
+    ("stats-items", ui::explore::scene_items),
+    ("stats-item", ui::explore::scene_item_detail),
+    ("stats-runes", ui::explore::scene_runes),
+    ("stats-spells", ui::explore::scene_spells),
+    ("stats-abilities", ui::explore::scene_abilities),
+    ("champion-items", ui::explore::scene_champion_items),
+    ("review", ui::review::scene_history),
+    ("review-match", ui::review::scene_match),
+    ("review-offline", ui::review::scene_offline),
+    ("worlds", ui::proplay::scene_worlds),
+    ("worlds-game", ui::proplay::scene_game),
+    ("leaderboard", ui::proplay::scene_leaderboard),
+    ("saved", ui::saved::scene_list),
+    ("saved-editor", ui::saved::scene_editor),
+    ("draft-empty", ui::draft::scene_empty_draft),
+    ("draft-pick", ui::draft::scene_pick),
+    ("draft-ban", ui::draft::scene_ban),
+    ("draft-locked", ui::draft::scene_locked),
+    ("draft-waiting", ui::draft::scene_waiting),
 ];
 
 pub fn fixture(name: &str) -> Value {
@@ -55,7 +74,7 @@ pub fn demo_metadata() -> DDragonData {
     .expect("fixture metadata parses")
 }
 
-fn report(name: &str, champion: &str, role: Role) -> BuildReport {
+pub fn report(name: &str, champion: &str, role: Role) -> BuildReport {
     let dd = demo_metadata();
     let data = fixture(name);
     let (id, champion) = dd.resolve_champion(champion).expect("fixture champion exists");
@@ -82,14 +101,14 @@ pub fn jax_report() -> BuildReport {
     report("jax_top", "Jax", Role::Top)
 }
 
-fn base(s: &mut State, tab: Tab) {
+pub fn base(s: &mut State, tab: Tab) {
     s.is_scene = true;
     s.build_load = Load::Idle;
     s.tab = tab;
     s.dd = Some(Arc::new(demo_metadata()));
 }
 
-fn show(s: &mut State, report: BuildReport) {
+pub fn show(s: &mut State, report: BuildReport) {
     s.champ_name = report.champion.clone();
     s.champ_key = report.champion_key.clone();
     s.role = report.role;
@@ -197,37 +216,21 @@ fn roulette(s: &mut State) {
     s.roulette_pick = 2;
 }
 
+/// Blind pick: the client shows neither roles nor enemy picks.
 fn champ_select(s: &mut State) {
-    matchup(s);
-    s.tab = Tab::ChampSelect;
-    let dd = demo_metadata();
-    let team = |names: [&str; 5], local: Option<usize>| -> Vec<DraftSlot> {
-        names
-            .iter()
-            .zip(Role::ALL_PLAYABLE)
-            .enumerate()
-            .map(|(i, (name, role))| {
-                let picked = dd.resolve_champion(name);
-                DraftSlot {
-                    champion_id: picked.as_ref().map_or(0, |c| c.0),
-                    champion_key: picked.as_ref().map(|c| dd.champ_key(c.0)),
-                    champion_name: picked.map_or_else(|| "Picking".into(), |c| c.1),
-                    role: Some(role),
-                    is_local: local == Some(i),
-                }
-            })
-            .collect()
-    };
-    s.lcu = LcuState {
-        connected: true,
-        in_champ_select: true,
-        local_champion: Some("Kog'Maw".into()),
-        local_role: Some(Role::Bot),
-        lane_opponent: Some("Draven".into()),
-        allies: team(["Aatrox", "Viego", "Ahri", "Kog'Maw", "Thresh"], Some(3)),
-        enemies: team(["Jax", "Lee Sin", "", "Draven", "Nautilus"], None),
-        ..Default::default()
-    };
+    ui::draft::scene_locked(s);
+    s.lcu.has_roles = false;
+    s.lcu.local_role = None;
+    s.lcu.ally_bans.clear();
+    s.lcu.enemy_bans.clear();
+    s.lcu.enemies.clear();
+    for ally in &mut s.lcu.allies {
+        ally.role = None;
+    }
+    // Without an enemy to face, the build is the champion's overall one.
+    show(s, report("kogmaw_bot", "Kog'Maw", Role::Bot));
+    s.vs_name.clear();
+    s.vs_key.clear();
 }
 
 fn standby(s: &mut State) {

@@ -4,11 +4,16 @@ pub mod account;
 pub mod builds;
 pub mod chrome;
 pub mod compare;
+pub mod draft;
+pub mod explore;
 pub mod home;
-pub mod lcu_view;
+pub mod matchups;
 pub mod parts;
 pub mod picker;
+pub mod proplay;
+pub mod review;
 pub mod roulette;
+pub mod saved;
 pub mod theme;
 pub mod tierlist;
 
@@ -25,11 +30,14 @@ use crate::coachless::{
     BuildReport, DDragonData, FunBuildEntry, PatchScope, RankBracket, RecommendedBuild, Role,
     TierEntry,
 };
-use crate::lcu::{ImportPlan, Imported, LcuState, import_build, poll_lcu};
+use crate::lcu::{ClientJob, ImportPlan, Imported, LcuState, import_build, poll_lcu};
 use crate::recent::{self, Recent};
 use parts::Ctx;
 
-const LCU_POLL_SECONDS: f64 = 3.0;
+/// How often to ask the League client for news while the draft is on screen.
+const LCU_DRAFT_SECONDS: f64 = 1.0;
+/// On other tabs it only has to notice that champ select started.
+const LCU_IDLE_SECONDS: f64 = 5.0;
 const TOAST_SECONDS: f64 = 4.5;
 const SPIN_STEPS: usize = 18;
 
@@ -40,11 +48,25 @@ pub enum Tab {
     TierList,
     Roulette,
     ChampSelect,
+    Stats,
+    Review,
+    ProPlay,
+    Saved,
+}
+
+/// Parts of the champion page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Section {
+    #[default]
+    Build,
+    Matchups,
+    Topic(explore::Topic),
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] =
-        [Tab::Home, Tab::Builds, Tab::TierList, Tab::Roulette, Tab::ChampSelect];
+    /// Tabs in the titlebar. Roulette opens from the tier list and home, saved builds from builds.
+    pub const NAV: [Tab; 7] =
+        [Tab::Home, Tab::Builds, Tab::TierList, Tab::Stats, Tab::ChampSelect, Tab::Review, Tab::ProPlay];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -53,6 +75,10 @@ impl Tab {
             Tab::TierList => "Tier list",
             Tab::Roulette => "Roulette",
             Tab::ChampSelect => "Champ select",
+            Tab::Stats => "Stats",
+            Tab::Review => "Review",
+            Tab::ProPlay => "Pro play",
+            Tab::Saved => "My builds",
         }
     }
 }
@@ -147,6 +173,7 @@ pub struct State {
     pub build_index: usize,
     pub build_load: Load,
     pub build_error: Option<String>,
+    pub section: Section,
     pub comparing: bool,
     pub pinned: Option<Pinned>,
 
@@ -179,13 +206,20 @@ pub struct State {
     pub importing: bool,
     pub toast: Option<Toast>,
 
+    pub draft: draft::Draft,
+    pub matchups: matchups::Matchups,
+    pub explore: explore::Explore,
+    pub review: review::Review,
+    pub proplay: proplay::ProPlay,
+    pub saved: saved::Saved,
+
     pub is_scene: bool,
     pub assets: AssetStore,
     assets_dirty: Arc<AtomicBool>,
     build_worker: Latest<BuildResult>,
     list_worker: Latest<ListResult>,
-    lcu_worker: Latest<LcuState>,
-    import_worker: Latest<Result<Imported, String>>,
+    lcu_worker: ClientJob<LcuState>,
+    import_worker: ClientJob<Result<Imported, String>>,
     sign_in_worker: Latest<Result<(Account, bool), String>>,
 }
 
@@ -207,6 +241,7 @@ impl Default for State {
             build_index: 0,
             build_load: Load::Loading,
             build_error: None,
+            section: Section::default(),
             comparing: false,
             pinned: None,
             tl_role: Role::All,
@@ -234,13 +269,19 @@ impl Default for State {
             lcu_next_poll: None,
             importing: false,
             toast: None,
+            draft: Default::default(),
+            matchups: Default::default(),
+            explore: Default::default(),
+            review: Default::default(),
+            proplay: Default::default(),
+            saved: Default::default(),
             is_scene: false,
             assets: AssetStore::default(),
             assets_dirty: Arc::new(AtomicBool::new(false)),
             build_worker: Latest::default(),
             list_worker: Latest::default(),
-            lcu_worker: Latest::default(),
-            import_worker: Latest::default(),
+            lcu_worker: ClientJob::default(),
+            import_worker: ClientJob::default(),
             sign_in_worker: Latest::default(),
         }
     }
@@ -253,6 +294,12 @@ impl State {
         self.lcu_worker.set_waker(waker.clone());
         self.import_worker.set_waker(waker.clone());
         self.sign_in_worker.set_waker(waker.clone());
+        self.draft.attach_waker(&waker);
+        self.matchups.attach_waker(&waker);
+        self.explore.attach_waker(&waker);
+        self.review.attach_waker(&waker);
+        self.proplay.attach_waker(&waker);
+        self.saved.attach_waker(&waker);
         let dirty = self.assets_dirty.clone();
         self.assets.attach_waker(Arc::new(move || {
             dirty.store(true, Ordering::Release);
@@ -307,7 +354,7 @@ impl State {
         })
     }
 
-    fn say(&mut self, message: impl Into<String>, good: bool) {
+    pub fn say(&mut self, message: impl Into<String>, good: bool) {
         self.toast = Some(Toast { message: message.into(), good, until: None });
     }
 }
@@ -349,6 +396,21 @@ pub fn request_builds(s: &mut State) {
     s.build_worker.request((dd, query, s.account.clone()), |(dd, q, auth)| {
         BuildResult::Report(api::fetch_builds(&dd, &q, &auth))
     });
+    open_part(s);
+}
+
+/// Loads the open part of the champion page. Runs again whenever the champion or filters change.
+fn open_part(s: &mut State) {
+    match s.section {
+        Section::Build => {}
+        Section::Matchups => matchups::open(s),
+        Section::Topic(topic) => explore::open_section(s, topic),
+    }
+}
+
+pub fn set_section(s: &mut State, section: Section) {
+    s.section = section;
+    open_part(s);
 }
 
 fn request_list(s: &mut State) {
@@ -379,9 +441,9 @@ fn request_list(s: &mut State) {
 fn request_lcu(s: &mut State) {
     if let Some(dd) = s.dd.clone()
         && !s.is_scene
-        && !s.lcu_worker.is_pending()
     {
-        s.lcu_worker.request(dd, |dd| poll_lcu(&dd));
+        // Does nothing while the last look is still under way.
+        s.lcu_worker.start(move || poll_lcu(&dd));
     }
 }
 
@@ -393,7 +455,12 @@ pub fn refresh(s: &mut State) {
         Tab::ChampSelect => {
             request_lcu(s);
             request_builds(s);
+            draft::open(s);
         }
+        Tab::Stats => explore::open(s),
+        Tab::Review => review::open(s),
+        Tab::ProPlay => proplay::open(s),
+        Tab::Saved => saved::open(s),
     }
 }
 
@@ -414,8 +481,11 @@ pub fn open_tab(s: &mut State, tab: Tab) {
         Tab::Roulette => s.fun_builds.is_empty(),
         Tab::ChampSelect => {
             request_lcu(s);
+            draft::open(s);
             false
         }
+        // These decide for themselves what is missing.
+        Tab::Stats | Tab::Review | Tab::ProPlay | Tab::Saved => true,
     };
     if empty {
         refresh(s);
@@ -427,7 +497,13 @@ pub fn change_filters(s: &mut State, change: impl FnOnce(&mut State)) {
     change(s);
     s.tier_list.clear();
     s.fun_builds.clear();
-    if matches!(s.tab, Tab::Home | Tab::TierList | Tab::Roulette) {
+    draft::filters_changed(s);
+    matchups::filters_changed(s);
+    explore::filters_changed(s);
+    review::filters_changed(s);
+    proplay::filters_changed(s);
+    saved::filters_changed(s);
+    if !matches!(s.tab, Tab::Builds | Tab::ChampSelect) {
         request_builds(s);
     }
     refresh(s);
@@ -458,6 +534,9 @@ pub fn open_build_for(s: &mut State, name: &str, key: &str, role: Role) {
 }
 
 pub fn set_role(s: &mut State, role: Role) {
+    if draft::choose_role(s, role) {
+        return;
+    }
     s.role = role;
     s.build_index = 0;
     request_builds(s);
@@ -481,12 +560,13 @@ pub fn choose_champion(s: &mut State, mode: PickerMode, name: &str, key: &str) {
     s.picker_open = None;
     match mode {
         PickerMode::Champion => {
-            show_champion(s, name, key);
-            // In champ select the draft decides the role.
-            if s.tab != Tab::ChampSelect {
-                s.tab = Tab::Builds;
-                s.role = main_role(s, key).unwrap_or(s.role);
+            // While there's a pick to make, the draft decides the role and the page stays.
+            if draft::preview(s, key) {
+                return;
             }
+            show_champion(s, name, key);
+            s.tab = Tab::Builds;
+            s.role = main_role(s, key).unwrap_or(s.role);
             request_builds(s);
         }
         PickerMode::Matchup => set_matchup(s, name, key),
@@ -534,16 +614,22 @@ pub fn import(s: &mut State) {
         s.say("This build has no complete rune page to import.", false);
         return;
     };
+    start_import(s, plan);
+}
+
+/// Sends a rune page to the League client, unless another import is under way. `s.importing` is
+/// true until it ends, and [`poll`] tells the player how it went. True when the import started.
+pub fn start_import(s: &mut State, plan: ImportPlan) -> bool {
     // Snapshots and scripts run against live data, but must never change someone's League client.
-    if s.is_scene || rune::is_headless() {
+    if s.is_scene || crate::shell::headless() {
         s.say("Imports are off in headless runs.", false);
-        return;
+        return false;
     }
     if s.importing {
-        return;
+        return false;
     }
-    s.importing = true;
-    s.import_worker.request(plan, |p| import_build(&p));
+    s.importing = s.import_worker.start(move || import_build(&plan));
+    s.importing
 }
 
 pub fn open_account(s: &mut State) {
@@ -585,11 +671,38 @@ pub fn sign_out(s: &mut State) {
     change_filters(s, |s| s.scope.extra = 0);
 }
 
+/// Coachless stopped accepting the sign-in, so Pro filters no longer apply.
+fn session_ended(s: &mut State) {
+    s.account = Account::default();
+    change_filters(s, |s| s.scope.extra = 0);
+    s.say("Coachless signed you out. Sign in again for Pro stats.", false);
+}
+
+/// Takes the answer to [`request_builds`].
+fn land_report(s: &mut State, result: Result<BuildReport, String>) {
+    match result {
+        Ok(report) => {
+            s.champ_name = report.champion.clone();
+            s.champ_key = report.champion_key.clone();
+            // A look at a suggestion isn't a champion the player chose.
+            if !draft::previewing(s) {
+                remember_champion(s, &report);
+            }
+            s.report = Some(report);
+        }
+        Err(e) => {
+            // The old report may be for another role or patch, and must not be imported as this one.
+            s.report = None;
+            s.build_error = Some(e);
+        }
+    }
+}
+
 /// Puts the open champion at the front of the recent list on the home page.
 fn remember_champion(s: &mut State, report: &BuildReport) {
     recent::remember(&mut s.recent, &report.champion, &report.champion_key, report.role);
     // Snapshots must not rewrite the player's own history.
-    if !s.is_scene && !rune::is_headless() {
+    if !s.is_scene && !crate::shell::headless() {
         let list = s.recent.clone();
         std::thread::spawn(move || recent::save(&list));
     }
@@ -635,18 +748,23 @@ pub fn tick_spin(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// Polls the League client only while its tab is open.
+/// Polls the League client: often on its own tab, now and then on the others, and never while the
+/// window is hidden.
 fn tick_lcu(s: &mut State, now: f64, tx: &mut Tx) {
-    if s.is_scene || s.tab != Tab::ChampSelect {
+    let own_tab = s.tab == Tab::ChampSelect;
+    // A headless capture of another tab has no use for the client, and must settle.
+    if s.is_scene || s.dd.is_none() || !tx.window_visible() || (!own_tab && crate::shell::headless()) {
         s.lcu_next_poll = None;
         return;
     }
-    let due = *s.lcu_next_poll.get_or_insert(now + LCU_POLL_SECONDS);
+    let next = now + if own_tab { LCU_DRAFT_SECONDS } else { LCU_IDLE_SECONDS };
+    // Opening the tab brings a slow poll forward.
+    let due = s.lcu_next_poll.map_or(now, |due| due.min(next));
     if now + 0.01 < due {
+        s.lcu_next_poll = Some(due);
         tx.wake_at(due);
         return;
     }
-    let next = now + LCU_POLL_SECONDS;
     s.lcu_next_poll = Some(next);
     tx.wake_at(next);
     request_lcu(s);
@@ -668,29 +786,33 @@ fn tick_toast(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// Follows the draft: loads a build when the player's champion, role or lane opponent changes.
-fn apply_lcu(s: &mut State, lcu: LcuState) {
-    let changed = lcu.local_champion != s.lcu.local_champion
-        || lcu.local_role != s.lcu.local_role
-        || lcu.lane_opponent != s.lcu.lane_opponent;
-    s.lcu = lcu;
-    let Some(name) = s.lcu.local_champion.clone().filter(|_| changed) else {
-        return;
-    };
-    let key = assets::normalize_champion_key(&name);
-    show_champion(s, &name, &key);
-    if let Some(role) = s.lcu.local_role {
-        s.role = role;
-    }
-    s.vs_name = s.lcu.lane_opponent.clone().unwrap_or_default();
-    s.vs_key = assets::normalize_champion_key(&s.vs_name);
-    request_builds(s);
-}
-
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.assets_dirty.swap(false, Ordering::AcqRel);
     changed |= tick_spin(s, now, tx);
     tick_lcu(s, now, tx);
+    // Before the draft's own work, which counts down from the time left in this answer.
+    if let Some(lcu) = s.lcu_worker.take() {
+        changed |= draft::follow(s, lcu, now);
+    }
+    // Before the screens' own work, so they see at once that `importing` ended.
+    if let Some(result) = s.import_worker.take() {
+        changed = true;
+        s.importing = false;
+        tx.animated();
+        match result {
+            Ok(Imported { spells: true }) => s.say("Runes and summoner spells imported.", true),
+            Ok(Imported { spells: false }) => {
+                s.say("Runes imported. Spells can be set once you're in champ select.", true);
+            }
+            Err(e) => s.say(e, false),
+        }
+    }
+    changed |= draft::poll(s, now, tx);
+    changed |= matchups::poll(s, now, tx);
+    changed |= explore::poll(s, now, tx);
+    changed |= review::poll(s, now, tx);
+    changed |= proplay::poll(s, now, tx);
+    changed |= saved::poll(s, now, tx);
 
     if let Some(result) = s.build_worker.take() {
         changed = true;
@@ -708,14 +830,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 Err(e) => s.build_error = Some(e),
             },
-            BuildResult::Report(Ok(report)) => {
-                s.champ_name = report.champion.clone();
-                s.champ_key = report.champion_key.clone();
-                remember_champion(s, &report);
-                s.report = Some(report);
-                tx.animated();
+            BuildResult::Report(result) => {
+                if result.is_ok() {
+                    tx.animated();
+                }
+                land_report(s, result);
             }
-            BuildResult::Report(Err(e)) => s.build_error = Some(e),
         }
     }
     if let Some(result) = s.list_worker.take() {
@@ -728,22 +848,6 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.fun_builds = rows;
             }
             ListResult::Tier(Err(e)) | ListResult::Fun(Err(e)) => s.list_error = Some(e),
-        }
-    }
-    if let Some(lcu) = s.lcu_worker.take() {
-        changed = true;
-        apply_lcu(s, lcu);
-    }
-    if let Some(result) = s.import_worker.take() {
-        changed = true;
-        s.importing = false;
-        tx.animated();
-        match result {
-            Ok(Imported { spells: true }) => s.say("Runes and summoner spells imported.", true),
-            Ok(Imported { spells: false }) => {
-                s.say("Runes imported. Spells can be set once you're in champ select.", true);
-            }
-            Err(e) => s.say(e, false),
         }
     }
     if let Some(result) = s.sign_in_worker.take() {
@@ -773,10 +877,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.account.ended() {
         changed = true;
-        s.account = Account::default();
-        s.scope.extra = 0;
         tx.animated();
-        s.say("Coachless signed you out. Sign in again for Pro stats.", false);
+        session_ended(s);
     }
     changed | tick_toast(s, now, tx)
 }
@@ -790,7 +892,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Tab::Builds => Some(s.champ_key.as_str()).filter(|k| !k.is_empty()),
         Tab::ChampSelect => s.lcu.local_champion.is_some().then_some(s.champ_key.as_str()),
         Tab::Roulette => s.fun_builds.get(s.roulette_pick).map(|b| b.champion_key.as_str()),
-        Tab::Home | Tab::TierList => None,
+        Tab::Home | Tab::TierList | Tab::Stats | Tab::Review | Tab::ProPlay | Tab::Saved => None,
     };
     let c = Ctx {
         s,
@@ -807,7 +909,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Tab::Builds => builds::view(&c),
         Tab::TierList => tierlist::view(&c),
         Tab::Roulette => roulette::view(&c),
-        Tab::ChampSelect => lcu_view::view(&c),
+        Tab::ChampSelect => draft::view(&c),
+        Tab::Stats => explore::view(&c),
+        Tab::Review => review::view(&c),
+        Tab::ProPlay => proplay::view(&c),
+        Tab::Saved => saved::view(&c),
     };
 
     let mut root = el()
@@ -883,6 +989,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_load_leaves_nothing_to_import() {
+        let mut s = demo();
+        set_matchup(&mut s, "Draven", "Draven");
+        set_role(&mut s, Role::Jungle);
+        land_report(&mut s, Err("No answer.".into()));
+        assert!(s.build().is_none() && s.build_error.is_some());
+        // Trying again asks for the same thing.
+        assert_eq!((s.champ_key.as_str(), s.vs_key.as_str(), s.role), ("KogMaw", "Draven", Role::Jungle));
+    }
+
+    #[test]
+    fn losing_the_sign_in_drops_numbers_from_combined_patches() {
+        let mut s = State::default();
+        scenes::tier_list(&mut s);
+        s.account = Account::preview("you@example.com", true);
+        s.scope.extra = 2;
+        session_ended(&mut s);
+        assert_eq!(s.scope.extra, 0);
+        assert!(s.tier_list.is_empty() && s.account.email().is_none());
+    }
+
+    #[test]
     fn choosing_the_pinned_build_swaps_sides() {
         let mut s = demo();
         open_jax(&mut s);
@@ -896,35 +1024,19 @@ mod tests {
     }
 
     #[test]
-    fn draft_changes_reload_only_when_something_relevant_changed() {
-        let mut s = demo();
-        let draft = |enemy: &str| LcuState {
-            connected: true,
-            in_champ_select: true,
-            local_champion: Some("Jax".into()),
-            local_role: Some(Role::Top),
-            lane_opponent: Some(enemy.into()),
-            ..Default::default()
-        };
-        apply_lcu(&mut s, draft("Aatrox"));
-        assert_eq!((s.champ_key.as_str(), s.vs_key.as_str(), s.role), ("Jax", "Aatrox", Role::Top));
-        // The player picks another opponent by hand; the next identical poll must not undo it.
-        set_matchup(&mut s, "Fiora", "Fiora");
-        apply_lcu(&mut s, draft("Aatrox"));
-        assert_eq!(s.vs_key, "Fiora");
-    }
-
-    #[test]
     fn champions_open_in_their_main_role_except_during_a_draft() {
         let mut s = State::default();
         scenes::tier_list(&mut s);
         s.role = Role::Bot;
         choose_champion(&mut s, PickerMode::Champion, "Thresh", "Thresh");
         assert_eq!((s.tab, s.role), (Tab::Builds, Role::Support));
-        s.tab = Tab::ChampSelect;
-        s.role = Role::Mid;
-        choose_champion(&mut s, PickerMode::Champion, "Thresh", "Thresh");
-        assert_eq!((s.tab, s.role), (Tab::ChampSelect, Role::Mid));
+        draft::scene_pick(&mut s);
+        choose_champion(&mut s, PickerMode::Champion, "Jinx", "Jinx");
+        assert_eq!((s.tab, s.role, s.champ_key.as_str()), (Tab::ChampSelect, Role::Bot, "Jinx"));
+        // With the pick made there is nothing left to preview, so it opens as a normal build.
+        draft::scene_locked(&mut s);
+        choose_champion(&mut s, PickerMode::Champion, "Jinx", "Jinx");
+        assert_eq!(s.tab, Tab::Builds);
     }
 
     #[test]

@@ -8,27 +8,96 @@ use rune::{Align, Color, El, SurfaceFit, col, el, row, text, text_input};
 
 use super::chrome::TITLEBAR_H;
 use super::parts::Ctx;
-use super::theme::{button, empty_state, games, palette, pressable, segment, segments, tier_mark, ty};
-use super::{Load, State, TierSort, open_build_for, refresh, request_meta};
+use super::theme::{Palette, button, empty_state, games, palette, pressable, segment, segments, tier_mark, ty};
+use super::{Section, State, Tab, TierSort, open_build_for, open_tab, refresh};
 use crate::assets::{icons, ready_pixels, role_icon_el, ui_icon_el};
 use crate::coachless::{Role, TierEntry, normalize_name};
 
 const ROW_H: f32 = 50.0;
+const ROW_PAD: f32 = 14.0;
 /// Win rates this far from 50% fill the bar.
 const BAR_RANGE: f64 = 5.0;
 const OFF_META_PICK_RATE: f64 = 2.5;
-const COLUMNS: [(TierSort, &str, f32); 3] = [
-    (TierSort::Pick, "Pick rate", 86.0),
-    (TierSort::Ban, "Ban rate", 86.0),
-    (TierSort::Games, "Games", 78.0),
-];
+const RANK_W: f32 = 40.0;
+const ACTION_W: f32 = 48.0;
+/// Space between a right-aligned number and the edge of its column, which is also the padding
+/// inside a header button, so headings end exactly where their numbers do.
+const NUM_PAD: f32 = 6.0;
+
+/// Column widths, shared by the header and every row. The champion takes what is left.
+#[derive(Clone, Copy)]
+struct Columns {
+    role: f32,
+    tier: f32,
+    rate: f32,
+    bar: f32,
+}
+
+impl Columns {
+    /// Everything widens together, so numbers stay near the names on a wide window.
+    fn new(content_w: f32) -> Self {
+        let scale = ((content_w - 2.0 * ROW_PAD) / 904.0).max(1.0);
+        Self { role: 106.0 * scale, tier: 56.0 * scale, rate: 84.0 * scale, bar: 124.0 * scale }
+    }
+}
 
 pub fn view(c: &Ctx) -> El {
     let (s, p) = (c.s, &c.p);
     let rows: Rc<[usize]> = visible_rows(s).into();
+    let loaded = covers_role(s);
+    let content = match c.list_error() {
+        Some(error) if !loaded => empty_state("Couldn't load the tier list", error, Some(c.retry_list()), p),
+        _ if !loaded && c.list_loading() => {
+            empty_state("Loading the tier list", "Fetching win rates for every champion and role.", None, p)
+        }
+        _ if !loaded => empty_state("Not enough games yet", "Try an older patch or more ranks.", None, p),
+        _ if rows.is_empty() => {
+            empty_state("No champions match", "Clear the filter or choose another role.", None, p)
+        }
+        _ => list(c, rows.clone()),
+    };
+    let summary = if loaded {
+        let picks = if rows.len() == 1 { "pick" } else { "picks" };
+        format!("{} {picks} with enough games to trust.", rows.len())
+    } else {
+        "Every champion, ranked by how often they win.".into()
+    };
+    let title = row()
+        .w_full()
+        .items_end()
+        .justify_between()
+        .gap(20.0)
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("Tier list").font(ty::TITLE).color(p.text))
+                .child(text(summary).font(ty::BODY).color(p.muted)),
+        )
+        .child(button("open-roulette", Some(&icons::SHUFFLE), "Roulette", p, |s: &mut State| {
+            open_tab(s, Tab::Roulette);
+        }));
+    c.page(
+        col()
+            .w_full()
+            .pt(TITLEBAR_H + 26.0)
+            .pb(36.0)
+            .gap(20.0)
+            .child(title)
+            .child(filters(c))
+            .child(content),
+    )
+}
+
+fn filters(c: &Ctx) -> El {
+    let (s, p) = (c.s, &c.p);
+    let popularity = segments([(false, "Everyone"), (true, "Off-meta")].map(|(off, label)| {
+        segment("popularity", &format!("pop-{off}"), None, Some(label), s.off_meta_only == off, p, move |s: &mut State| {
+            s.off_meta_only = off;
+        })
+    }));
     let search = row()
         .h(36.0)
-        .w(200.0)
+        .w(220.0)
         .px(11.0)
         .gap(8.0)
         .items_center()
@@ -39,74 +108,53 @@ pub fn view(c: &Ctx) -> El {
             text_input(&s.tl_search, ty::LABEL)
                 .key("tier-search")
                 .label("Filter champions")
-                .placeholder("Filter", p.faint)
+                .placeholder("Filter champions", p.faint)
                 .color(p.text)
                 .grow(1.0)
                 .shrink()
                 .on_edit(|s: &mut State| &mut s.tl_search),
         );
-    let popularity = segments([(false, "Everyone"), (true, "Off-meta")].map(|(off, label)| {
-        segment("popularity", &format!("pop-{off}"), None, Some(label), s.off_meta_only == off, p, move |s: &mut State| {
-            s.off_meta_only = off;
-        })
-    }));
-    let header = row()
+    row()
         .w_full()
-        .flex_wrap()
-        .items_end()
-        .justify_between()
-        .gap(16.0)
-        .child(
-            col()
-                .gap(4.0)
-                .child(text("Tier list").font(ty::TITLE).color(p.text))
-                .child(
-                    text(format!("{} picks with enough games to trust.", rows.len()))
-                        .font(ty::BODY)
-                        .color(p.muted),
-                ),
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(10.0)
-                .child(c.role_control("tier-role", &Role::ALL_WITH_ANY, s.tl_role, |s, r| {
-                    s.tl_role = r;
-                    refresh(s);
-                }))
-                .child(popularity)
-                .child(search),
+        .items_center()
+        .gap(10.0)
+        .child(c.role_control("tier-role", &Role::ALL_WITH_ANY, s.tl_role, set_role_filter))
+        .child(popularity)
+        .child(el().grow(1.0))
+        .child(search)
+}
+
+fn list(c: &Ctx, rows: Rc<[usize]>) -> El {
+    let s = c.s;
+    let mut out = col().w_full().gap(18.0);
+    let ranked = s.tl_sort == TierSort::Winrate && s.tl_search.text.trim().is_empty();
+    if ranked && rows.len() >= 3 {
+        out = out.child(
+            el().w_full()
+                .equal_columns(3)
+                .gap(14.0)
+                .children(rows.iter().take(3).map(|&i| feature(c, &s.tier_list[i]))),
         );
-    let mut body = col()
-        .w_full()
-        .pt(TITLEBAR_H + 26.0)
-        .pb(36.0)
-        .gap(22.0)
-        .child(header);
-    let loading = s.list_load == Load::Loading || (s.dd.is_none() && s.build_error.is_none());
-    let error = s.list_error.as_ref().or(s.build_error.as_ref().filter(|_| s.dd.is_none()));
-    if let Some(error) = error {
-        let retry = button("retry", Some(&icons::REFRESH), "Try again", p, |s: &mut State| {
-            if s.dd.is_some() { refresh(s) } else { request_meta(s) }
-        });
-        body = body.child(empty_state("Couldn't load the tier list", error, Some(retry), p));
-    } else if s.tier_list.is_empty() && loading {
-        body = body.child(empty_state("Loading the tier list", "Fetching win rates for every champion and role.", None, p));
-    } else if rows.is_empty() {
-        body = body.child(empty_state("No champions match", "Clear the filter or choose another role.", None, p));
-    } else {
-        let ranked = s.tl_sort == TierSort::Winrate && s.tl_search.text.trim().is_empty();
-        if ranked && rows.len() >= 3 {
-            body = body.child(
-                el().w_full()
-                    .equal_columns(3)
-                    .gap(14.0)
-                    .children(rows.iter().take(3).map(|&i| feature(c, &s.tier_list[i]))),
-            );
-        }
-        body = body.child(table(c, rows)).opacity(if loading { 0.5 } else { 1.0 });
     }
-    c.page(body)
+    out.child(table(c, rows))
+}
+
+/// Whether the loaded list can answer for the chosen role. A list loaded for every role answers
+/// for each of them, so switching between roles needs no request.
+fn covers_role(s: &State) -> bool {
+    let has = |role: Role| s.tier_list.iter().any(|e| e.role == role);
+    match s.tl_role {
+        // Some ranks have too few games for one of the lanes, so any two mean it wasn't filtered.
+        Role::All => Role::ALL_PLAYABLE.into_iter().filter(|&r| has(r)).count() > 1,
+        role => has(role),
+    }
+}
+
+fn set_role_filter(s: &mut State, role: Role) {
+    s.tl_role = role;
+    if !covers_role(s) {
+        refresh(s);
+    }
 }
 
 fn visible_rows(s: &State) -> Vec<usize> {
@@ -115,6 +163,7 @@ fn visible_rows(s: &State) -> Vec<usize> {
         .tier_list
         .iter()
         .enumerate()
+        .filter(|(_, e)| s.tl_role == Role::All || e.role == s.tl_role)
         .filter(|(_, e)| !s.off_meta_only || e.pick_rate <= OFF_META_PICK_RATE)
         .filter(|(_, e)| query.is_empty() || normalize_name(&e.champion).contains(&query))
         .map(|(i, _)| i)
@@ -131,9 +180,17 @@ fn visible_rows(s: &State) -> Vec<usize> {
     rows
 }
 
-fn open(e: &TierEntry) -> impl Fn(&mut State) + 'static {
+/// Opens a champion on one part of its page. The part is set first, so only its data loads.
+fn open(e: &TierEntry, section: Section) -> impl Fn(&mut State) + 'static {
     let (name, key, role) = (e.champion.clone(), e.champion_key.clone(), e.role);
-    move |s| open_build_for(s, &name, &key, role)
+    move |s| {
+        s.section = section;
+        open_build_for(s, &name, &key, role);
+    }
+}
+
+fn describe(e: &TierEntry) -> String {
+    format!("{} {}, {:.1}% win rate", e.champion, e.role.label(), e.winrate)
 }
 
 fn feature(c: &Ctx, e: &TierEntry) -> El {
@@ -142,18 +199,22 @@ fn feature(c: &Ctx, e: &TierEntry) -> El {
     if let Some(px) = ready_pixels(&c.s.assets.champion_centered_splash(&e.champion_key)) {
         art = art.pixels_fit(px, SurfaceFit::Fill).surface_anchor(Align::Center, Align::Start);
     }
+    // Splashes are 16:9. Showing at least the top 60% keeps every face in the card.
+    let h = (c.content_w() * 0.115).max(if c.h < 760.0 { 132.0 } else { 150.0 });
     pressable(
         el().key(format!("feature-{}-{}", e.champion_key, e.role.label()))
             .w_full()
-            .h(if c.h < 760.0 { 132.0 } else { 164.0 })
+            .min_w(0.0)
+            .h(h)
             .radius(18.0)
             .continuous_corners()
             .clip_rounded(18.0)
             .fill(p.panel),
         p,
-        open(e),
+        open(e, Section::Build),
     )
     .press_scale(0.985)
+    .label(describe(e))
     .child(art)
     .child(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -164,13 +225,20 @@ fn feature(c: &Ctx, e: &TierEntry) -> El {
             .w_full()
             .h_full()
             .padding(16.0)
+            .gap(12.0)
             .items_end()
             .justify_between()
             .child(
                 col()
                     .gap(4.0)
                     .shrink()
-                    .child(text(&e.champion).font(ty::HEADING).color(p.text).truncate())
+                    .child(
+                        text(&e.champion)
+                            .font(ty::HEADING)
+                            .color(p.text)
+                            .truncate()
+                            .help_when_truncated(&e.champion),
+                    )
                     .child(
                         row()
                             .gap(6.0)
@@ -185,28 +253,42 @@ fn feature(c: &Ctx, e: &TierEntry) -> El {
 
 fn table(c: &Ctx, rows: Rc<[usize]>) -> El {
     let (s, p) = (c.s, &c.p);
-    let sort = |by: TierSort, label: &str| {
+    let columns = Columns::new(c.content_w());
+    let label = |name: &str| text(name).font(ty::LABEL).color(p.muted);
+    let sort = |by: TierSort, name: &str| {
         let on = s.tl_sort == by;
-        pressable(
-            row().key(format!("sort-{label}")).h(28.0).px(6.0).gap(4.0).items_center().radius(7.0),
-            p,
-            move |s: &mut State| s.tl_sort = by,
+        row().w(columns.rate).justify_end().child(
+            pressable(
+                row().key(format!("sort-{name}")).h(28.0).px(NUM_PAD).gap(4.0).items_center().radius(7.0),
+                p,
+                move |s: &mut State| s.tl_sort = by,
+            )
+            .checked(on)
+            .label(format!("Sort by {}", name.to_lowercase()))
+            // Before the label, so the label doesn't move off its numbers when chosen.
+            .children(on.then(|| ui_icon_el(&icons::CHEVRON_DOWN, 11.0, p.text)))
+            .child(
+                text(name)
+                    .font(if on { ty::LABEL_STRONG } else { ty::LABEL })
+                    .color(if on { p.text } else { p.muted }),
+            ),
         )
-        .child(text(label).font(if on { ty::LABEL_STRONG } else { ty::LABEL }).color(if on { p.text } else { p.muted }))
-        .children(on.then(|| ui_icon_el(&icons::CHEVRON_DOWN, 11.0, p.text)))
     };
     let head = row()
         .w_full()
         .h(36.0)
-        .px(14.0)
+        .px(ROW_PAD)
         .items_center()
-        .child(el().w(40.0))
-        .child(el().grow(1.0).child(text("Champion").font(ty::LABEL).color(p.muted)))
-        .child(el().w(110.0).child(text("Role").font(ty::LABEL).color(p.muted)))
-        .child(el().w(64.0).child(text("Tier").font(ty::LABEL).color(p.muted)))
-        // Pulled left by the button's own padding, so its label sits over the numbers.
-        .child(el().w(196.0).child(sort(TierSort::Winrate, "Win rate").offset(-6.0, 0.0)))
-        .children(COLUMNS.map(|(by, label, w)| row().w(w).justify_end().child(sort(by, label))));
+        .child(el().w(RANK_W))
+        .child(el().grow(1.0).min_w(0.0).child(label("Champion")))
+        .child(el().w(columns.role).child(label("Role")))
+        .child(el().w(columns.tier).child(label("Tier")))
+        .child(sort(TierSort::Winrate, "Win rate"))
+        .child(el().w(columns.bar))
+        .child(sort(TierSort::Pick, "Pick rate"))
+        .child(sort(TierSort::Ban, "Ban rate"))
+        .child(sort(TierSort::Games, "Games"))
+        .child(el().w(ACTION_W));
     let keys = rows.clone();
     let list = col().key("tier-rows").w_full().virtual_rows(
         rows.len(),
@@ -215,74 +297,85 @@ fn table(c: &Ctx, rows: Rc<[usize]>) -> El {
             let e = &s.tier_list[keys[i]];
             format!("{}-{}", e.champion_key, e.role.label()).into()
         },
-        move |s: &State, i| table_row(s, &s.tier_list[rows[i]], i),
+        move |s: &State, i| table_row(s, &s.tier_list[rows[i]], i, columns),
     );
     col().w_full().child(head).child(list)
 }
 
-fn table_row(s: &State, e: &TierEntry, index: usize) -> El {
+fn table_row(s: &State, e: &TierEntry, index: usize, columns: Columns) -> El {
     let p = palette(None);
     let c = Ctx { s, p, w: 0.0, h: 0.0 };
-    pressable(
-        row().w_full().h(ROW_H).px(14.0).items_center().radius(12.0),
+    let number = |value: String, main: bool| {
+        row().w(columns.rate).pr(NUM_PAD).justify_end().child(
+            text(value)
+                .font(if main { ty::NUM } else { ty::NUM_SMALL })
+                .color(if main { p.text } else { p.muted }),
+        )
+    };
+    let matchups = pressable(
+        el().key(format!("matchups-{}-{}", e.champion_key, e.role.label()))
+            .size(32.0, 32.0)
+            .radius(9.0)
+            .center(),
         &p,
-        open(e),
+        open(e, Section::Matchups),
+    )
+    .label(format!("{} {} matchups", e.champion, e.role.label()))
+    .help("Matchups")
+    .child(ui_icon_el(&icons::SWORDS, 15.0, p.faint).group_color(p.text));
+    pressable(
+        row().w_full().h(ROW_H).px(ROW_PAD).items_center().radius(12.0),
+        &p,
+        open(e, Section::Build),
     )
     .press_scale(1.0)
-    .child(el().w(40.0).child(text((index + 1).to_string()).font(ty::NUM_SMALL).color(p.faint)))
+    .hover_group()
+    .label(describe(e))
+    .child(el().w(RANK_W).child(text((index + 1).to_string()).font(ty::NUM_SMALL).color(p.faint)))
     .child(
         row()
             .grow(1.0)
-            .shrink()
+            .min_w(0.0)
+            .pr(12.0)
             .gap(12.0)
             .items_center()
             .child(c.portrait(&e.champion_key, &e.champion, 34.0))
-            .child(text(&e.champion).font(ty::BODY_STRONG).color(p.text).truncate()),
+            .child(
+                text(&e.champion)
+                    .font(ty::BODY_STRONG)
+                    .color(p.text)
+                    .truncate()
+                    .help_when_truncated(&e.champion),
+            ),
     )
     .child(
         row()
-            .w(110.0)
+            .w(columns.role)
             .gap(7.0)
             .items_center()
             .child(role_icon_el(e.role, 14.0, p.faint))
             .child(text(e.role.label()).font(ty::LABEL).color(p.muted)),
     )
-    .child(row().w(64.0).child(tier_mark(&e.tier, &p)))
-    .child(
-        row()
-            .w(196.0)
-            .gap(12.0)
-            .items_center()
-            .child(el().w(50.0).child(text(format!("{:.1}%", e.winrate)).font(ty::NUM).color(p.text)))
-            .child(balance(e.winrate, &p)),
-    )
-    .children(
-        [
-            (format!("{:.1}%", e.pick_rate), COLUMNS[0].2),
-            (format!("{:.1}%", e.ban_rate), COLUMNS[1].2),
-            (games(e.games), COLUMNS[2].2),
-        ]
-        .map(|(value, w)| {
-            row()
-                .w(w)
-                .pr(6.0)
-                .justify_end()
-                .child(text(value).font(ty::NUM_SMALL).color(p.muted))
-        }),
-    )
+    .child(row().w(columns.tier).child(tier_mark(&e.tier, &p)))
+    .child(number(format!("{:.1}%", e.winrate), true))
+    .child(row().w(columns.bar).pl(16.0).items_center().child(balance(e.winrate, columns.bar - 20.0, &p)))
+    .child(number(format!("{:.1}%", e.pick_rate), false))
+    .child(number(format!("{:.1}%", e.ban_rate), false))
+    .child(number(games(e.games), false))
+    .child(row().w(ACTION_W).justify_end().child(matchups))
 }
 
 /// A bar growing right from 50% when winning and left when losing.
-fn balance(winrate: f64, p: &super::theme::Palette) -> El {
-    const HALF: f32 = 52.0;
+fn balance(winrate: f64, w: f32, p: &Palette) -> El {
+    let half = w / 2.0;
     let share = ((winrate - 50.0) / BAR_RANGE).clamp(-1.0, 1.0) as f32;
-    let len = (HALF * share.abs()).max(2.0);
-    let (x, color) = if share >= 0.0 { (HALF, p.good) } else { (HALF - len, p.bad) };
-    el().size(HALF * 2.0, 6.0)
+    let len = (half * share.abs()).max(2.0);
+    let (x, color) = if share >= 0.0 { (half, p.good) } else { (half - len, p.bad) };
+    el().size(w, 6.0)
         .radius(3.0)
         .fill(Color::srgba(0xFFFFFF0B))
         .child(el().absolute(x, 0.0).size(len, 6.0).radius(3.0).fill(color))
-        .child(el().absolute(HALF - 0.5, -3.0).size(1.0, 12.0).fill(Color::srgba(0xFFFFFF40)))
+        .child(el().absolute(half - 0.5, -3.0).size(1.0, 12.0).fill(Color::srgba(0xFFFFFF40)))
         .motion(motion::SETTLE)
 }
 
@@ -310,5 +403,20 @@ mod tests {
         let rows = visible_rows(&s);
         assert!(rows.iter().all(|&i| s.tier_list[i].pick_rate <= OFF_META_PICK_RATE));
         assert!(rows.is_sorted_by(|&a, &b| s.tier_list[a].games >= s.tier_list[b].games));
+    }
+
+    #[test]
+    fn a_list_loaded_for_one_role_never_stands_in_for_another() {
+        let mut s = State::default();
+        scenes::tier_list(&mut s);
+        set_role_filter(&mut s, Role::Jungle);
+        assert!(covers_role(&s));
+        assert!(visible_rows(&s).iter().all(|&i| s.tier_list[i].role == Role::Jungle));
+
+        s.tier_list.retain(|e| e.role == Role::Jungle);
+        for role in [Role::Top, Role::All] {
+            s.tl_role = role;
+            assert!(!covers_role(&s), "{role:?}");
+        }
     }
 }

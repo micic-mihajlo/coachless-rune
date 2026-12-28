@@ -1,14 +1,16 @@
 //! Roulette: a reel of off-meta picks. Cards sit on a loop around the centre; spinning moves the
 //! loop, and the winner's splash fades in behind the reel when it lands.
 
+use std::f32::consts::FRAC_PI_2;
+
 use rune::tok::motion;
 use rune::{Color, El, col, el, row, text};
 
 use super::chrome::TITLEBAR_H;
 use super::parts::Ctx;
-use super::theme::{button, empty_state, games, pressable, primary_button, ty};
-use super::{Load, RouletteAnim, State, open_build_for, refresh, request_meta, start_spin};
-use crate::assets::{icons, role_icon_el};
+use super::theme::{button, empty_state, games, pressable, primary_button, quiet_button, ty};
+use super::{RouletteAnim, State, Tab, open_build_for, open_tab, refresh, start_spin};
+use crate::assets::{icons, role_icon_el, ui_icon_el};
 use crate::coachless::{FunBuildEntry, Role};
 
 /// Cards further than this from the centre are invisible, so they can loop round unseen.
@@ -17,6 +19,7 @@ const VISIBLE: i32 = 3;
 pub fn view(c: &Ctx) -> El {
     let (s, p) = (c.s, &c.p);
     let spinning = s.roulette_anim != RouletteAnim::Idle;
+    let back = ui_icon_el(&icons::CHEVRON_DOWN, 13.0, p.muted).rotate(FRAC_PI_2);
     let header = row()
         .w_full()
         .items_end()
@@ -25,6 +28,13 @@ pub fn view(c: &Ctx) -> El {
         .child(
             col()
                 .gap(4.0)
+                .child(
+                    quiet_button("back", Some(back), "Tier list", p, |s: &mut State| open_tab(s, Tab::TierList))
+                        .label("Back to the tier list")
+                        .self_start()
+                        // Its padding hangs outside, so the arrow lines up with the title.
+                        .ml(-8.0),
+                )
                 .child(text("Roulette").font(ty::TITLE).color(p.text))
                 .child(
                     text("Picks that win more than half their games and almost nobody plays.")
@@ -45,26 +55,20 @@ pub fn view(c: &Ctx) -> El {
     }
     let body = match pick {
         Some(pick) => col().w_full().items_center().gap(22.0).child(reel(c, spinning)).child(result(c, pick, spinning)),
-        None if s.list_load == Load::Loading || (s.dd.is_none() && s.build_error.is_none()) => {
+        None if c.list_loading() => {
             empty_state("Finding off-meta picks", "Checking which rare champions are winning on this patch.", None, p)
         }
-        None => {
-            let error = s.list_error.as_ref().or(s.build_error.as_ref());
-            let retry = button("retry", Some(&icons::REFRESH), "Try again", p, |s: &mut State| {
-                if s.dd.is_some() { refresh(s) } else { request_meta(s) }
-            });
-            match error {
-                Some(e) => empty_state("Couldn't load picks", e, Some(retry), p),
-                None => empty_state("No off-meta picks in this role", "Try another role, or a wider rank.", None, p),
-            }
-        }
+        None => match c.list_error() {
+            Some(error) => empty_state("Couldn't load picks", error, Some(c.retry_list()), p),
+            None => empty_state("No off-meta picks here", "Try another role or more ranks.", None, p),
+        },
     };
-    page.child(c.page(col().pt(TITLEBAR_H + 26.0).pb(36.0).gap(26.0).child(header).child(body)))
+    page.child(c.page(col().pt(TITLEBAR_H + 16.0).pb(36.0).gap(24.0).child(header).child(body)))
 }
 
 fn reel(c: &Ctx, spinning: bool) -> El {
     let s = c.s;
-    let h = (c.h - 316.0).clamp(290.0, 520.0);
+    let h = (c.h - 320.0).clamp(290.0, 620.0);
     let w = h * 0.56;
     let step = w + 18.0;
     let n = s.fun_builds.len() as i32;

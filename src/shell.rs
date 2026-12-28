@@ -1,7 +1,7 @@
 //! Desktop shell integration: the per-user installer entry points, one running instance, the
 //! window icon and the system tray.
 //!
-//! `main` calls [`start`] first and [`run`] last; everything else here is private.
+//! `main` calls [`start`] first and [`run`] last.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -81,7 +81,9 @@ fn lock_tray() -> MutexGuard<'static, Option<Tray>> {
     TRAY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn headless() -> bool {
+/// Whether this run is for output rather than a player, so it must leave their files and their
+/// League client alone. Unlike `rune::is_headless`, it also recognises such a run of a release build.
+pub fn headless() -> bool {
     rune::is_headless() || std::env::args().skip(1).any(|arg| is_headless_flag(&arg))
 }
 

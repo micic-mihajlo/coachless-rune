@@ -46,14 +46,14 @@ pub struct Query {
     pub vs: String,
 }
 
-enum ApiError {
+pub enum ApiError {
     /// 401 or 403: the endpoint or filter needs Pro.
     Locked,
     Other(String),
 }
 
 impl ApiError {
-    fn message(self) -> String {
+    pub fn message(self) -> String {
         match self {
             ApiError::Locked => "This needs Coachless Pro.".into(),
             ApiError::Other(m) => m,
@@ -73,14 +73,22 @@ pub fn client() -> Result<&'static Client, String> {
     CLIENT.as_ref().map_err(Clone::clone)
 }
 
-fn post<T: DeserializeOwned>(path: &str, body: &Value, auth: &Account) -> Result<T, ApiError> {
-    post_url(&format!("{API}/{path}"), body, auth)
+pub fn post<T: DeserializeOwned>(path: &str, body: &Value, auth: &Account) -> Result<T, ApiError> {
+    send(&format!("{API}/{path}"), Some(body), auth)
 }
 
-fn post_url<T: DeserializeOwned>(url: &str, body: &Value, auth: &Account) -> Result<T, ApiError> {
+/// Like [`post`], for endpoints read with GET.
+pub fn fetch<T: DeserializeOwned>(path: &str, auth: &Account) -> Result<T, ApiError> {
+    send(&format!("{API}/{path}"), None, auth)
+}
+
+fn send<T: DeserializeOwned>(url: &str, body: Option<&Value>, auth: &Account) -> Result<T, ApiError> {
     let http = client().map_err(ApiError::Other)?;
     let send = |token: Option<&String>| {
-        let mut req = http.post(url).json(body);
+        let mut req = match body {
+            Some(body) => http.post(url).json(body),
+            None => http.get(url),
+        };
         if let Some(token) = token {
             req = req.bearer_auth(token);
         }
@@ -102,7 +110,7 @@ fn post_url<T: DeserializeOwned>(url: &str, body: &Value, auth: &Account) -> Res
     }
 }
 
-fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+pub fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
     client()?
         .get(url)
         .send()
@@ -111,7 +119,7 @@ fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
         .map_err(|_| format!("Can't load {}.", url.rsplit('/').next().unwrap_or(url)))
 }
 
-fn joined<T>(handle: thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+pub fn joined<T>(handle: thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
     handle
         .join()
         .unwrap_or_else(|_| Err("A background request failed.".into()))
@@ -229,23 +237,23 @@ fn entries(v: &Value) -> impl Iterator<Item = (&str, &Value)> {
         .map(|(k, v)| (k.as_str(), v))
 }
 
-fn array(v: &Value) -> &[Value] {
+pub fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn ids(v: &Value) -> Vec<i64> {
+pub fn ids(v: &Value) -> Vec<i64> {
     array(v).iter().filter_map(Value::as_i64).collect()
 }
 
-fn int(v: &Value) -> i64 {
+pub fn int(v: &Value) -> i64 {
     v.as_i64().unwrap_or(0)
 }
 
-fn float(v: &Value) -> f64 {
+pub fn float(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.0)
 }
 
-fn string(v: &Value) -> String {
+pub fn string(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
@@ -258,7 +266,7 @@ fn str_id(info: &Value) -> Option<i64> {
 // Builds
 // ---------------------------------------------------------------------------------------------
 
-fn filters(
+pub fn filters(
     dd: &DDragonData,
     champion: Option<i64>,
     role: Role,
@@ -457,7 +465,7 @@ pub fn fetch_builds(dd: &DDragonData, q: &Query, auth: &Account) -> Result<Build
         if let Ok(v) = recommended(&wide, auth)
             && !array(&v["builds"]).is_empty()
         {
-            notes.push(format!("Too few {} games. Showing all ranks.", rank.label()));
+            notes.push("Too few games at the ranks you chose. Showing all ranks.".into());
             data = v;
             rank = RankBracket::All;
         }
@@ -629,7 +637,7 @@ fn lead_first(items: &mut Vec<Stat>) {
     }
 }
 
-fn tier_rows(
+pub fn tier_rows(
     dd: &DDragonData,
     role: Role,
     rank: RankBracket,
@@ -882,7 +890,7 @@ mod tests {
         });
         let store = rune::credentials::Credentials::memory();
         let (account, _) = sign_in(&url, store, "me@x.gg", "pw", false).unwrap();
-        let got: Result<Vec<i64>, _> = post_url(&format!("{url}/data"), &json!({}), &account);
+        let got: Result<Vec<i64>, _> = send(&format!("{url}/data"), Some(&json!({})), &account);
         assert_eq!(got.map_err(ApiError::message), Ok(vec![7]));
         assert_eq!(*log.lock().unwrap(), ["/Auth/login", "/data", "/Auth/refresh", "/data"]);
     }
