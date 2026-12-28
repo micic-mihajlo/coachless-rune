@@ -1,283 +1,317 @@
-//! Visual design tokens, custom `rune-kit` theme, typography scale, and shared surface primitives.
+//! Colour, type, and the small set of controls every screen is built from.
 //!
-//! League-meets-Linear obsidian palette: deep cosmic surfaces, sharp 1px top-lit hairlines,
-//! restrained warm hextech gold (`#D4AF6A`) reserved for focal moments, emerald (`#34D399`) for
-//! positive winrate/WPA, and coral (`#FB7185`) for matchup danger or negative deltas.
+//! The interface is neutral graphite. Colour carries meaning in exactly three places: blue and
+//! orange for win probability gained and lost (distinguishable with any colour vision), and one
+//! tint sampled from the current champion's splash art.
 
-use rune::tok::TextStyle;
-use rune::{Color, El, el, text};
-use rune_kit::{
-    ButtonMetrics, BySize, FieldMetrics, Kit, PaletteFocus, PaletteSeed, Radius,
-};
+use rune::tok::{TextStyle, motion};
+use rune::{Align, Color, Cursor, El, Icon, IntoPressHandler, col, el, row, text};
 
-/// Semantic color palette for the entire Coachless desktop interface.
+use crate::assets::ui_icon_el;
+
+/// Tint used before a champion's splash has loaded.
+const DEFAULT_TINT: u32 = 0xD8C7A6;
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color,
-    pub sidebar: Color,
-    pub surface1: Color,
-    pub surface2: Color,
-    pub surface3: Color,
-    pub surface_glass: Color,
-    pub border: Color,
-    pub border_strong: Color,
-    pub border_top: Color,
-    pub border_bottom: Color,
+    pub panel: Color,
+    pub raised: Color,
+    pub line: Color,
     pub text: Color,
-    pub text_muted: Color,
-    pub text_faint: Color,
-    pub gold: Color,
-    pub gold_bright: Color,
-    pub gold_soft: Color,
-    pub gold_border: Color,
-    pub emerald: Color,
-    pub emerald_soft: Color,
-    pub emerald_border: Color,
-    pub coral: Color,
-    pub coral_soft: Color,
-    pub coral_border: Color,
-    pub sky: Color,
-    pub sky_soft: Color,
-    pub sky_border: Color,
-    pub violet: Color,
-    pub violet_soft: Color,
-    pub violet_border: Color,
+    pub muted: Color,
+    pub faint: Color,
+    /// Win probability gained.
+    pub good: Color,
+    /// Win probability lost.
+    pub bad: Color,
+    /// The current champion's colour.
+    pub tint: Color,
+    /// Text on a `text`-coloured surface.
+    pub ink: Color,
     pub hover: Color,
     pub press: Color,
-    pub shadow: Color,
-    pub shadow_deep: Color,
-    pub scrim: Color,
 }
 
-/// Returns the canonical obsidian + hextech gold palette.
-pub fn palette() -> Palette {
+pub fn palette(tint: Option<Color>) -> Palette {
     Palette {
-        bg: Color::srgb(0x090A0F),
-        sidebar: Color::srgb(0x0C0E15),
-        surface1: Color::srgb(0x11141E),
-        surface2: Color::srgb(0x171B28),
-        surface3: Color::srgb(0x202638),
-        surface_glass: Color::srgba(0x11141EC2),
-        border: Color::srgba(0xFFFFFF15),
-        border_strong: Color::srgba(0xFFFFFF29),
-        border_top: Color::srgba(0xFFFFFF1E),
-        border_bottom: Color::srgba(0xFFFFFF08),
-        text: Color::srgb(0xF3F5FA),
-        text_muted: Color::srgb(0x9BA5BC),
-        text_faint: Color::srgb(0x6B758E),
-        gold: Color::srgb(0xD4AF6A),
-        gold_bright: Color::srgb(0xF1D79E),
-        gold_soft: Color::srgba(0xD4AF6A22),
-        gold_border: Color::srgba(0xD4AF6A66),
-        emerald: Color::srgb(0x34D399),
-        emerald_soft: Color::srgba(0x34D39920),
-        emerald_border: Color::srgba(0x34D39952),
-        coral: Color::srgb(0xFB7185),
-        coral_soft: Color::srgba(0xFB718520),
-        coral_border: Color::srgba(0xFB718555),
-        sky: Color::srgb(0x60A5FA),
-        sky_soft: Color::srgba(0x60A5FA20),
-        sky_border: Color::srgba(0x60A5FA4D),
-        violet: Color::srgb(0xA78BFA),
-        violet_soft: Color::srgba(0xA78BFA22),
-        violet_border: Color::srgba(0xA78BFA55),
-        hover: Color::srgba(0xFFFFFF0D),
-        press: Color::srgba(0xFFFFFF17),
-        shadow: Color::srgba(0x00000068),
-        shadow_deep: Color::srgba(0x00000099),
-        scrim: Color::srgba(0x05060AC8),
+        bg: Color::srgb(0x0D0E10),
+        panel: Color::srgb(0x16171A),
+        raised: Color::srgb(0x222428),
+        line: Color::srgba(0xFFFFFF12),
+        text: Color::srgb(0xF4F2ED),
+        muted: Color::srgb(0xA9A8A3),
+        faint: Color::srgb(0x85847F),
+        good: Color::srgb(0x74B9FF),
+        bad: Color::srgb(0xFF9066),
+        tint: tint.unwrap_or(Color::srgb(DEFAULT_TINT)),
+        ink: Color::srgb(0x131416),
+        hover: Color::srgba(0xFFFFFF0C),
+        press: Color::srgba(0xFFFFFF16),
     }
 }
 
-/// Editorial typographic scale using tabular numerals (`tnum`) for aligned stats.
+/// Tracking tightens as size grows; numbers always use tabular figures so columns line up.
 pub mod ty {
     use super::TextStyle;
 
-    pub const HERO: TextStyle = TextStyle::new(30.0, 760.0).tracking(-0.55);
-    pub const PAGE_TITLE: TextStyle = TextStyle::new(22.0, 720.0).tracking(-0.35);
-    pub const CARD_TITLE: TextStyle = TextStyle::new(15.5, 660.0).tracking(-0.15);
-    pub const METRIC_LG: TextStyle = TextStyle::new(20.0, 720.0).features("'tnum' 1");
-    pub const BODY: TextStyle = TextStyle::new(13.5, 500.0);
-    pub const BODY_STRONG: TextStyle = TextStyle::new(13.5, 640.0);
-    pub const LABEL: TextStyle = TextStyle::new(12.0, 520.0);
-    pub const LABEL_STRONG: TextStyle = TextStyle::new(12.0, 650.0);
-    pub const MICRO: TextStyle = TextStyle::new(10.5, 700.0).tracking(0.85);
-    pub const MONO_SM: TextStyle = TextStyle::new(12.0, 540.0).mono().features("'tnum' 1");
-    pub const MONO_MD: TextStyle = TextStyle::new(13.5, 640.0).mono().features("'tnum' 1");
+    const TNUM: &str = "'tnum' 1";
+
+    pub const HERO: TextStyle = TextStyle::new(56.0, 720.0).tracking(-1.9).lh(58.0);
+    pub const HERO_SMALL: TextStyle = TextStyle::new(44.0, 720.0).tracking(-1.4).lh(46.0);
+    pub const FIGURE: TextStyle = TextStyle::new(40.0, 640.0).tracking(-1.2).lh(42.0).features(TNUM);
+    pub const TITLE: TextStyle = TextStyle::new(28.0, 680.0).tracking(-0.7).lh(34.0);
+    pub const HEADING: TextStyle = TextStyle::new(16.0, 620.0).tracking(-0.2);
+    pub const BODY: TextStyle = TextStyle::new(13.5, 450.0).lh(20.0);
+    pub const BODY_STRONG: TextStyle = TextStyle::new(13.5, 600.0);
+    pub const LABEL: TextStyle = TextStyle::new(12.5, 500.0);
+    pub const LABEL_STRONG: TextStyle = TextStyle::new(12.5, 620.0);
+    pub const SMALL: TextStyle = TextStyle::new(11.5, 500.0).tracking(0.05);
+    pub const NUM: TextStyle = TextStyle::new(13.0, 600.0).features(TNUM);
+    pub const NUM_SMALL: TextStyle = TextStyle::new(11.5, 500.0).features(TNUM);
 }
 
-/// Builds a bespoke dark `rune-kit` `Kit` harmonized with our obsidian + hextech gold palette.
-pub fn build_kit() -> Kit {
-    let base = rune_theme_opencode::kit(true);
-    let p = palette();
-    let mut k = Kit::from_palette_focus(
-        PaletteSeed {
-            bg: p.surface1,
-            fg: p.text,
-            accent: p.gold,
-        },
-        PaletteFocus::Accent,
-    );
-    k.glyph = base.glyph.clone();
-    k.c.page = p.bg;
-    k.c.bg_base = p.surface2;
-    k.c.bg_deep = p.sidebar;
-    k.c.layer_01 = p.surface1;
-    k.c.layer_02 = p.surface2;
-    k.c.layer_03 = p.surface3;
-    k.c.bg_button_neutral = p.surface2;
-    k.c.bg_contrast = p.gold;
-    k.c.text_contrast = Color::srgb(0x0B0C10);
-    k.c.icon_contrast = Color::srgb(0x0B0C10);
-    k.c.bg_icon_button_contrast = p.gold;
-    k.c.submit_fg = Color::srgb(0x0B0C10);
-    k.c.submit_icon = Color::srgb(0x0B0C10);
-    k.c.border_base = p.border;
-    k.c.border_strong = p.border_strong;
-    k.radius = Radius {
-        xs: 4.0,
-        sm: 6.0,
-        md: 8.0,
-        lg: 12.0,
-        xl: 16.0,
-    };
-
-    let btn = |height, padding_x, radius, icon| ButtonMetrics {
-        height,
-        padding_x,
-        radius,
-        icon,
-    };
-    k.metrics.button = Some(BySize {
-        mini: btn(24.0, 9.0, 6.0, 12.0),
-        small: btn(28.0, 11.0, 7.0, 14.0),
-        regular: btn(34.0, 14.0, 8.0, 15.0),
-        large: btn(38.0, 18.0, 10.0, 16.0),
-        extra_large: btn(42.0, 20.0, 12.0, 18.0),
-    });
-    k.metrics.field = Some(FieldMetrics {
-        height: 34.0,
-        large_height: 38.0,
-        padding_x: 11.0,
-        ..FieldMetrics::kit(&k)
-    });
-    k.legible_text()
-}
-
-/// Top-lit obsidian card container with subtle depth shadow.
-pub fn card(p: &Palette) -> El {
-    el().radius(14.0)
+pub fn panel(p: &Palette) -> El {
+    col()
+        .w_full()
+        .padding(20.0)
+        .radius(18.0)
         .continuous_corners()
-        .fill(p.surface1)
-        .border_gradient(1.0, p.border_top, p.border_bottom)
-        .shadow(8.0, 24.0, p.shadow)
+        .fill(p.panel)
+        .border_gradient(1.0, Color::srgba(0xFFFFFF14), Color::srgba(0xFFFFFF06))
 }
 
-/// Crisp rounded status/metadata pill.
-pub fn pill(label: impl Into<String>, fg: Color, bg: Color, border: Color) -> El {
-    el().px(9.0)
-        .py(3.5)
-        .radius(6.0)
-        .fill(bg)
-        .border(1.0, border)
-        .center()
-        .child(text(label.into()).font(ty::LABEL_STRONG).color(fg))
+/// Press and hover behaviour shared by everything clickable.
+pub fn pressable<M>(e: El, p: &Palette, on_press: impl IntoPressHandler<M>) -> El {
+    e.role("button")
+        .hover(p.hover)
+        .press(p.press)
+        .press_scale(0.97)
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, 2.0, p.text)
+        .on_press(on_press)
 }
 
-/// Compact uppercase micro-pill.
-pub fn micro_pill(label: impl Into<String>, fg: Color, bg: Color, border: Color) -> El {
-    el().px(7.0)
-        .py(2.5)
-        .radius(5.0)
-        .fill(bg)
-        .border(1.0, border)
-        .center()
-        .child(text(label.into()).font(ty::MICRO).color(fg))
+fn button_body(key: &str, icon: Option<&'static Icon>, label: &str, fg: Color) -> El {
+    let mut b = row()
+        .key(key)
+        .h(36.0)
+        .px(14.0)
+        .gap(7.0)
+        .items_center()
+        .justify_center()
+        .radius(10.0)
+        .continuous_corners();
+    if let Some(ic) = icon {
+        b = b.child(ui_icon_el(ic, 15.0, fg));
+    }
+    b.child(text(label).font(ty::LABEL_STRONG).color(fg))
 }
 
-/// Tier badge styled with semantic Riot-inspired hierarchy (`S+` gold, `S` amber, `A` sky, `B` emerald).
-pub fn tier_badge(tier: &str, p: &Palette) -> El {
-    let (fg, bg, border) = match tier {
-        "S+" => (p.gold_bright, p.gold_soft, p.gold_border),
-        "S" => (Color::srgb(0xFBBF24), Color::srgba(0xFBBF2420), Color::srgba(0xFBBF2452)),
-        "A" => (p.sky, p.sky_soft, p.sky_border),
-        "B" => (p.emerald, p.emerald_soft, p.emerald_border),
-        "C" => (p.text_muted, p.surface2, p.border_strong),
-        _ => (p.coral, p.coral_soft, p.coral_border),
-    };
-    el().min_w(34.0)
-        .px(8.0)
-        .py(3.0)
-        .radius(6.0)
-        .fill(bg)
-        .border(1.0, border)
-        .center()
-        .child(text(tier).font(ty::LABEL_STRONG).color(fg))
+/// The one main action on a screen.
+pub fn primary_button<M>(
+    key: &str,
+    icon: Option<&'static Icon>,
+    label: &str,
+    p: &Palette,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    pressable(button_body(key, icon, label, p.ink), p, on_press)
+        .fill(p.text)
+        .hover_brightness(0.92)
 }
 
-/// Color for a winrate percentage (`50.0` baseline).
-pub fn wr_color(wr: f64, p: &Palette) -> Color {
-    if wr >= 52.0 {
-        p.gold_bright
-    } else if wr >= 50.0 {
-        p.emerald
-    } else if wr >= 48.5 {
-        p.text_muted
-    } else {
-        p.coral
+pub fn button<M>(
+    key: &str,
+    icon: Option<&'static Icon>,
+    label: &str,
+    p: &Palette,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    pressable(button_body(key, icon, label, p.text), p, on_press).fill(p.raised)
+}
+
+pub fn icon_button<M>(
+    key: &str,
+    icon: &'static Icon,
+    label: &str,
+    p: &Palette,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    pressable(
+        el().key(key).size(32.0, 32.0).radius(9.0).center(),
+        p,
+        on_press,
+    )
+    .label(label)
+    .help(label)
+    .child(ui_icon_el(icon, 16.0, p.muted))
+}
+
+/// A selected pill that glides between the options of one control.
+pub fn selection_pill(group: &str, radius: f32, fill: Color) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(radius)
+        .fill(fill)
+        .matched(group)
+        .matched_in_place()
+        .matched_motion(motion::SNAP)
+}
+
+/// One option of a segmented control. Wrap several in [`segments`].
+pub fn segment<M>(
+    group: &str,
+    key: &str,
+    icon: Option<El>,
+    label: Option<&str>,
+    active: bool,
+    p: &Palette,
+    on_press: impl IntoPressHandler<M>,
+) -> El {
+    let mut content = row().items_center().gap(6.0).children(icon);
+    if let Some(label) = label {
+        content = content.child(
+            text(label)
+                .font(ty::LABEL_STRONG)
+                .color(if active { p.text } else { p.muted }),
+        );
+    }
+    let mut seg = el().key(key).h(30.0).px(11.0).radius(8.0).center();
+    if active {
+        seg = seg.child(selection_pill(group, 8.0, Color::srgba(0xFFFFFF1F)));
+    }
+    pressable(seg, p, on_press)
+        .hover(if active { Color::TRANSPARENT } else { p.hover })
+        .checked(active)
+        .child(content)
+}
+
+pub fn segments(items: impl IntoIterator<Item = El>) -> El {
+    row()
+        .gap(2.0)
+        .padding(3.0)
+        .radius(11.0)
+        .fill(Color::srgba(0xFFFFFF0D))
+        .children(items)
+}
+
+pub fn heading(title: &str, p: &Palette) -> El {
+    text(title).font(ty::HEADING).color(p.text)
+}
+
+/// A short message with an optional action, for locked data and fallbacks.
+pub fn notice(message: &str, action: Option<El>, p: &Palette) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(16.0)
+        .px(16.0)
+        .py(10.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .child(text(message).font(ty::BODY).color(p.muted).wrap().shrink())
+        .children(action)
+}
+
+/// Centred title, explanation and optional action for a screen with nothing to show.
+pub fn empty_state(title: &str, body: &str, action: Option<El>, p: &Palette) -> El {
+    col()
+        .key("empty-state")
+        .w_full()
+        .py(72.0)
+        .gap(10.0)
+        .items_center()
+        .child(text(title).font(ty::HEADING).color(p.text))
+        .child(
+            row().max_w(420.0).justify_center().child(
+                text(body)
+                    .font(ty::BODY)
+                    .color(p.muted)
+                    .wrap()
+                    .shrink()
+                    .align(Align::Center),
+            ),
+        )
+        .children(action.map(|a| el().pt(8.0).child(a)))
+}
+
+/// `+1.15`, `−0.74`, or an en dash when the sample is too small to score.
+pub fn wpa(value: Option<f64>) -> String {
+    match value {
+        Some(v) if v < -0.004 => format!("\u{2212}{:.2}", v.abs()),
+        Some(v) => format!("+{:.2}", v.abs()),
+        None => "\u{2013}".into(),
     }
 }
 
-/// Color for a WPA delta (Win Probability Added).
-pub fn wpa_color(wpa: f64, p: &Palette) -> Color {
-    if wpa >= 0.0 {
-        p.emerald
-    } else {
-        p.coral
+pub fn wpa_color(value: Option<f64>, p: &Palette) -> Color {
+    match value {
+        // Within a tenth of a point is noise, so it gets no colour.
+        Some(v) if v >= 0.1 => p.good,
+        Some(v) if v <= -0.1 => p.bad,
+        Some(_) => p.muted,
+        None => p.faint,
     }
 }
 
-/// Formats game counts cleanly (`42148` -> `"42.1k"`, `2687` -> `"2,687"`).
-pub fn format_games(games: i64) -> String {
-    if games >= 100_000 {
-        format!("{:.0}k", games as f64 / 1000.0)
-    } else if games >= 10_000 {
-        format!("{:.1}k", games as f64 / 1000.0)
-    } else if games >= 1_000 {
-        format!("{},{:03}", games / 1000, games % 1000)
-    } else {
-        games.to_string()
+pub fn tier_mark(tier: &str, p: &Palette) -> El {
+    let base = el().h(22.0).min_w(30.0).px(7.0).radius(7.0).center();
+    match tier {
+        "S+" => base.fill(p.text).child(text(tier).font(ty::LABEL_STRONG).color(p.ink)),
+        "S" => base.fill(p.raised).child(text(tier).font(ty::LABEL_STRONG).color(p.text)),
+        "A" => base.fill(p.panel).child(text(tier).font(ty::LABEL_STRONG).color(p.muted)),
+        _ => base.child(text(tier).font(ty::LABEL).color(p.faint)),
     }
 }
 
-/// Extracts clean 1-2 character fallback initials for a champion or item name while icons load.
-///
-/// Strips apostrophes before word-splitting so possessives like `"Doran's Blade"` become `"DB"`
-/// and `"Guinsoo's Rageblade"` becomes `"GR"`.
+/// `870`, `2.7k`, `42.1k`, `138k`.
+pub fn games(n: i64) -> String {
+    match n {
+        100_000.. => format!("{}k", (n + 500) / 1000),
+        1_000.. => format!("{:.1}k", n as f64 / 1000.0),
+        _ => n.to_string(),
+    }
+}
+
+/// One or two letters standing in for art that hasn't loaded (`"Doran's Blade"` → `"DB"`).
 pub fn initials(name: &str) -> String {
     let cleaned: String = name.chars().filter(|&c| c != '\'' && c != '’').collect();
-    let mut parts = cleaned
+    let mut words = cleaned
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty());
-    let first = parts.next().unwrap_or("?");
-    if let Some(second) = parts.next() {
-        let a = first.chars().next().unwrap_or('?');
-        let b = second.chars().next().unwrap_or('?');
-        format!("{a}{b}").to_uppercase()
-    } else {
-        first.chars().take(2).collect::<String>().to_uppercase()
+        .filter(|w| !w.is_empty());
+    let first = words.next().unwrap_or("?");
+    match words.next() {
+        Some(second) => first.chars().take(1).chain(second.chars().take(1)).collect::<String>(),
+        None => first.chars().take(2).collect(),
     }
+    .to_uppercase()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::initials;
+    use super::*;
 
     #[test]
     fn initials_strip_apostrophes_cleanly() {
         assert_eq!(initials("Doran's Blade"), "DB");
         assert_eq!(initials("Guinsoo's Rageblade"), "GR");
-        assert_eq!(initials("Lethal Tempo"), "LT");
         assert_eq!(initials("Flash"), "FL");
+    }
+
+    #[test]
+    fn wpa_formats_sign_zero_and_missing() {
+        assert_eq!(wpa(Some(1.148)), "+1.15");
+        assert_eq!(wpa(Some(-0.737)), "\u{2212}0.74");
+        assert_eq!(wpa(Some(-0.001)), "+0.00");
+        assert_eq!(wpa(None), "\u{2013}");
+    }
+
+    #[test]
+    fn game_counts_stay_short() {
+        assert_eq!(games(870), "870");
+        assert_eq!(games(2687), "2.7k");
+        assert_eq!(games(42148), "42.1k");
+        assert_eq!(games(138420), "138k");
     }
 }

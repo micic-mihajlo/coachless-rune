@@ -1,48 +1,75 @@
-//! Modular UI architecture for Coachless Rune.
-//!
-//! Organizes the application into cohesive view modules (`builds`, `roulette`, `tierlist`,
-//! `lcu_view`, `picker`, `theme`) sharing a single state machine and zero-UI-thread-I/O
-//! Riot asset store.
+//! Application state, the actions that change it, and the root view.
 
 pub mod builds;
+pub mod chrome;
+pub mod compare;
 pub mod lcu_view;
+pub mod parts;
 pub mod picker;
 pub mod roulette;
+pub mod settings;
 pub mod theme;
 pub mod tierlist;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune::tok::motion;
-use rune::{Align, Color, Cursor, Cx, El, Latest, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, text};
-use rune_kit::Kit;
+use rune::{Cx, El, Latest, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el};
 
+use crate::api::{self, Query};
 use crate::assets::{self, AssetStore};
 use crate::coachless::{
-    BuildReport, DDragonData, FunBuildEntry, RankBracket, Role, TierEntry, fetch_builds,
-    fetch_fun_builds, fetch_tier_list, load_metadata,
+    BuildReport, CoachlessAuth, DDragonData, FunBuildEntry, PatchScope, RankBracket,
+    RecommendedBuild, Role, TierEntry, load_coachless_auth,
 };
-use crate::lcu::{LcuState, poll_lcu};
-use theme::{Palette, micro_pill, palette, ty};
+use crate::lcu::{ImportPlan, Imported, LcuState, import_build, poll_lcu};
+use parts::Ctx;
 
-/// Top-level navigation tabs.
+const LCU_POLL_SECONDS: f64 = 3.0;
+const TOAST_SECONDS: f64 = 4.5;
+const SPIN_STEPS: usize = 18;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Builds,
-    OffMeta,
     TierList,
+    Roulette,
     ChampSelect,
 }
 
-/// Which slot the Visual Champion Picker overlay is selecting for.
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Builds, Tab::TierList, Tab::Roulette, Tab::ChampSelect];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Builds => "Builds",
+            Tab::TierList => "Tier list",
+            Tab::Roulette => "Roulette",
+            Tab::ChampSelect => "Champ select",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PickerMode {
     Champion,
     Matchup,
 }
 
-/// Explicit state machine for the Off-Meta Roulette spin animation, driven via `Tx::wake_at`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    Patch,
+    Rank,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TierSort {
+    Winrate,
+    Pick,
+    Ban,
+    Games,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum RouletteAnim {
     #[default]
@@ -50,892 +77,787 @@ pub enum RouletteAnim {
     Spinning {
         steps_left: usize,
         next_at: f64,
-        target_idx: usize,
     },
 }
 
-/// Results delivered off-thread from background Coachless / Data Dragon / LCU workers.
-pub enum WorkerResult {
-    Meta(Result<DDragonData, String>),
-    Builds(Result<BuildReport, String>),
-    TierList(Result<Vec<TierEntry>, String>),
-    FunBuilds(Result<Vec<FunBuildEntry>, String>),
-    Lcu(LcuState, Option<BuildReport>),
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Load {
+    #[default]
+    Idle,
+    Loading,
 }
 
-/// Complete reactive application state.
+/// Where the Pro session stands. Credentials live in memory only.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Session {
+    #[default]
+    None,
+    Checking,
+    /// Accepted by Coachless.
+    Active,
+    /// Loaded from the environment or `.env`; not checked yet.
+    FromEnv,
+    Rejected(String),
+}
+
+pub struct Toast {
+    pub message: String,
+    pub good: bool,
+    until: Option<f64>,
+}
+
+/// A build held for comparison while the player browses.
+#[derive(Clone)]
+pub struct Pinned {
+    pub champion: String,
+    pub champion_key: String,
+    pub role: Role,
+    pub patch: String,
+    pub build: RecommendedBuild,
+}
+
+pub enum BuildResult {
+    Meta(Box<Result<DDragonData, String>>, CoachlessAuth),
+    Report(Result<BuildReport, String>),
+}
+
+pub enum ListResult {
+    Tier(Result<Vec<TierEntry>, String>),
+    Fun(Result<Vec<FunBuildEntry>, String>),
+}
+
 pub struct State {
     pub tab: Tab,
+    pub menu: Option<Menu>,
     pub rank: RankBracket,
+    pub scope: PatchScope,
+    pub dd: Option<Arc<DDragonData>>,
+
     pub role: Role,
-    pub fun_role: Role,
-    pub tl_role: Role,
-    pub off_meta_only: bool,
-    pub tl_search: TextEdit,
     pub champ_name: String,
     pub champ_key: String,
     pub vs_name: String,
     pub vs_key: String,
+    pub report: Option<BuildReport>,
+    pub build_index: usize,
+    pub build_load: Load,
+    pub build_error: Option<String>,
+    pub comparing: bool,
+    pub pinned: Option<Pinned>,
+
+    pub tl_role: Role,
+    pub tl_sort: TierSort,
+    pub tl_search: TextEdit,
+    pub off_meta_only: bool,
+    pub tier_list: Vec<TierEntry>,
+    pub fun_role: Role,
+    pub fun_builds: Vec<FunBuildEntry>,
+    pub roulette_pick: usize,
+    pub roulette_anim: RouletteAnim,
+    pub list_load: Load,
+    pub list_error: Option<String>,
+
     pub picker_open: Option<PickerMode>,
     pub picker_search: TextEdit,
     pub picker_tag: Option<&'static str>,
-    pub dd: Option<DDragonData>,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub builds: Option<BuildReport>,
-    pub tier_list: Vec<TierEntry>,
-    pub fun_builds: Vec<FunBuildEntry>,
-    pub roulette_pick: Option<usize>,
-    pub roulette_anim: RouletteAnim,
-    pub roulette_seed: usize,
+    pub picker_cursor: usize,
+
+    pub settings_open: bool,
+    pub cookie_edit: TextEdit,
+    pub header_edit: TextEdit,
+    pub auth: CoachlessAuth,
+    pub session: Session,
+
     pub lcu: LcuState,
-    pub lcu_next_poll: Option<f64>,
+    lcu_next_poll: Option<f64>,
+    pub importing: bool,
+    pub toast: Option<Toast>,
+
     pub is_scene: bool,
     pub assets: AssetStore,
-    pub assets_dirty: Arc<AtomicBool>,
-    pub worker: Latest<WorkerResult>,
-    pub kit: Kit,
+    assets_dirty: Arc<AtomicBool>,
+    build_worker: Latest<BuildResult>,
+    list_worker: Latest<ListResult>,
+    lcu_worker: Latest<LcuState>,
+    import_worker: Latest<Result<Imported, String>>,
+    session_worker: Latest<(CoachlessAuth, Result<(), String>)>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             tab: Tab::Builds,
+            menu: None,
             rank: RankBracket::EmeraldPlus,
+            scope: PatchScope::default(),
+            dd: None,
             role: Role::Bot,
-            fun_role: Role::All,
-            tl_role: Role::All,
-            off_meta_only: false,
-            tl_search: TextEdit::new(""),
             champ_name: "Kog'Maw".into(),
             champ_key: "KogMaw".into(),
-            vs_name: "Draven".into(),
-            vs_key: "Draven".into(),
+            vs_name: String::new(),
+            vs_key: String::new(),
+            report: None,
+            build_index: 0,
+            build_load: Load::Loading,
+            build_error: None,
+            comparing: false,
+            pinned: None,
+            tl_role: Role::All,
+            tl_sort: TierSort::Winrate,
+            tl_search: TextEdit::new(""),
+            off_meta_only: false,
+            tier_list: Vec::new(),
+            fun_role: Role::All,
+            fun_builds: Vec::new(),
+            roulette_pick: 0,
+            roulette_anim: RouletteAnim::Idle,
+            list_load: Load::Idle,
+            list_error: None,
             picker_open: None,
             picker_search: TextEdit::new(""),
             picker_tag: None,
-            dd: None,
-            loading: true,
-            error: None,
-            builds: None,
-            tier_list: Vec::new(),
-            fun_builds: Vec::new(),
-            roulette_pick: None,
-            roulette_anim: RouletteAnim::Idle,
-            roulette_seed: 1,
+            picker_cursor: 0,
+            settings_open: false,
+            cookie_edit: TextEdit::new(""),
+            header_edit: TextEdit::new(""),
+            auth: CoachlessAuth::default(),
+            session: Session::None,
             lcu: LcuState::default(),
             lcu_next_poll: None,
+            importing: false,
+            toast: None,
             is_scene: false,
             assets: AssetStore::default(),
             assets_dirty: Arc::new(AtomicBool::new(false)),
-            worker: Latest::default(),
-            kit: theme::build_kit(),
+            build_worker: Latest::default(),
+            list_worker: Latest::default(),
+            lcu_worker: Latest::default(),
+            import_worker: Latest::default(),
+            session_worker: Latest::default(),
         }
     }
 }
 
 impl State {
-    /// Active Data Dragon version string (falling back cleanly before metadata arrives).
+    pub fn attach_waker(&mut self, waker: Waker) {
+        self.build_worker.set_waker(waker.clone());
+        self.list_worker.set_waker(waker.clone());
+        self.lcu_worker.set_waker(waker.clone());
+        self.import_worker.set_waker(waker.clone());
+        self.session_worker.set_waker(waker.clone());
+        let dirty = self.assets_dirty.clone();
+        self.assets.attach_waker(Arc::new(move || {
+            dirty.store(true, Ordering::Release);
+            waker();
+        }));
+    }
+
     pub fn dd_ver(&self) -> &str {
         self.dd
             .as_ref()
-            .map(|d| d.ddragon_version.as_str())
-            .filter(|v| !v.is_empty())
-            .unwrap_or(assets::DEFAULT_DDRAGON_VERSION)
+            .map_or(assets::DEFAULT_DDRAGON_VERSION, |d| d.ddragon_version.as_str())
+    }
+
+    /// Whether every requested image is loaded and drawn, for headless captures.
+    pub fn settled(&self) -> bool {
+        self.assets.all_ready() && !self.assets_dirty.load(Ordering::Acquire)
+    }
+
+    /// The loaded report, unless it belongs to a champion no longer on screen: numbers must never
+    /// appear under another champion's name while the next report loads.
+    pub fn shown_report(&self) -> Option<&BuildReport> {
+        self.report.as_ref().filter(|r| r.champion_key == self.champ_key)
+    }
+
+    pub fn build(&self) -> Option<&RecommendedBuild> {
+        let report = self.shown_report()?;
+        report.builds.get(self.build_index).or(report.builds.first())
+    }
+
+    fn pin(&self, index: usize) -> Option<Pinned> {
+        let report = self.report.as_ref()?;
+        Some(Pinned {
+            champion: report.champion.clone(),
+            champion_key: report.champion_key.clone(),
+            role: report.role,
+            patch: report.patch.clone(),
+            build: report.builds.get(index)?.clone(),
+        })
+    }
+
+    /// The pinned build, unless it is the build already on screen.
+    pub fn comparison(&self) -> Option<&Pinned> {
+        let (report, build) = (self.shown_report()?, self.build()?);
+        self.pinned.as_ref().filter(|p| {
+            self.comparing
+                && !(p.champion_key == report.champion_key
+                    && p.role == report.role
+                    && p.patch == report.patch
+                    && p.build.keystone_id == build.keystone_id
+                    && p.build.first_item_id == build.first_item_id
+                    && p.build.second_item_id == build.second_item_id)
+        })
+    }
+
+    fn say(&mut self, message: impl Into<String>, good: bool) {
+        self.toast = Some(Toast { message: message.into(), good, until: None });
     }
 }
 
-/// Fetches Riot Data Dragon & Coachless patch metadata off-thread.
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
 pub fn request_meta(s: &mut State) {
-    s.loading = true;
-    s.error = None;
-    s.worker.request((), |_| WorkerResult::Meta(load_metadata()));
+    s.assets.retry_failed();
+    s.build_load = Load::Loading;
+    s.build_error = None;
+    s.build_worker.request((), |()| {
+        BuildResult::Meta(Box::new(api::load_metadata()), load_coachless_auth())
+    });
 }
 
-/// Fetches Coachless WPA recommended builds for the active champion, role, rank, and optional matchup.
 pub fn request_builds(s: &mut State) {
-    let Some(dd) = s.dd.clone() else {
-        request_meta(s);
-        return;
-    };
-    let champ = s.champ_name.trim().to_string();
-    if champ.is_empty() {
+    if s.is_scene {
         return;
     }
-    let vs = s.vs_name.trim().to_string();
-    let role = s.role;
-    let rank = s.rank;
-    s.loading = true;
-    s.error = None;
-    s.worker.request((dd, champ, role, rank, vs), |(dd, c, r, rk, v)| {
-        WorkerResult::Builds(fetch_builds(&dd, &c, r, rk, &v))
-    });
-}
-
-/// Fetches the Champion Tier List for the active role, rank, and off-meta filter.
-pub fn request_tier_list(s: &mut State) {
     let Some(dd) = s.dd.clone() else {
         request_meta(s);
         return;
     };
-    let role = s.tl_role;
-    let rank = s.rank;
-    let off_meta = s.off_meta_only;
-    s.loading = true;
-    s.error = None;
-    s.worker.request((dd, role, rank, off_meta), |(dd, r, rk, om)| {
-        WorkerResult::TierList(fetch_tier_list(&dd, r, rk, om))
+    let query = Query {
+        champion: s.champ_name.clone(),
+        role: s.role,
+        rank: s.rank,
+        scope: s.scope,
+        vs: s.vs_name.clone(),
+    };
+    s.build_load = Load::Loading;
+    s.build_error = None;
+    s.build_worker.request((dd, query, s.auth.clone()), |(dd, q, auth)| {
+        BuildResult::Report(api::fetch_builds(&dd, &q, &auth))
     });
 }
 
-/// Fetches enriched Off-Meta Roulette builds off-thread.
-pub fn request_fun_builds(s: &mut State) {
+fn request_list(s: &mut State) {
+    if s.is_scene {
+        return;
+    }
     let Some(dd) = s.dd.clone() else {
-        request_meta(s);
         return;
     };
-    let role = s.fun_role;
-    let rank = s.rank;
-    s.loading = true;
-    s.error = None;
-    s.worker.request((dd, role, rank), |(dd, r, rk)| {
-        WorkerResult::FunBuilds(fetch_fun_builds(&dd, r, rk))
-    });
-}
-
-/// Polls the local League Client (LCU) off-thread and auto-loads the locked champion's matchup build.
-pub fn request_lcu(s: &mut State) {
-    let Some(dd) = s.dd.clone() else {
-        request_meta(s);
-        return;
-    };
-    let rank = s.rank;
-    let active_vs = s.vs_name.trim().to_string();
-    s.loading = true;
-    s.worker.request((dd, rank, active_vs), |(dd, rk, existing_vs)| {
-        let lcu = poll_lcu(&dd);
-        let auto_build = if lcu.in_champ_select
-            && let Some(ref champ) = lcu.local_champion
-        {
-            let enemy = if !existing_vs.is_empty() {
-                existing_vs.as_str()
-            } else {
-                lcu.lane_opponent.as_deref().unwrap_or("")
-            };
-            fetch_builds(&dd, champ, lcu.local_role.unwrap_or(Role::Top), rk, enemy).ok()
-        } else {
-            None
-        };
-        WorkerResult::Lcu(lcu, auto_build)
-    });
-}
-
-/// Jumps directly to the Builds tab for a chosen champion and role.
-pub fn open_build_for(s: &mut State, champion: String, champ_key: String, role: Role) {
-    s.champ_name = champion;
-    s.champ_key = if champ_key.is_empty() {
-        assets::normalize_champion_key(&s.champ_name)
+    let (rank, scope, auth) = (s.rank, s.scope, s.auth.clone());
+    s.list_load = Load::Loading;
+    s.list_error = None;
+    if s.tab == Tab::Roulette {
+        let role = s.fun_role;
+        s.fun_builds.clear();
+        s.roulette_anim = RouletteAnim::Idle;
+        s.list_worker.request((), move |()| {
+            ListResult::Fun(api::fetch_fun_builds(&dd, role, rank, scope, &auth))
+        });
     } else {
-        champ_key
+        let role = s.tl_role;
+        s.list_worker.request((), move |()| {
+            ListResult::Tier(api::fetch_tier_list(&dd, role, rank, scope, &auth))
+        });
+    }
+}
+
+fn request_lcu(s: &mut State) {
+    if let Some(dd) = s.dd.clone()
+        && !s.is_scene
+        && !s.lcu_worker.is_pending()
+    {
+        s.lcu_worker.request(dd, |dd| poll_lcu(&dd));
+    }
+}
+
+/// Loads whatever the current tab shows. Lists reload because rank or patch may have changed.
+pub fn refresh(s: &mut State) {
+    match s.tab {
+        Tab::Builds => request_builds(s),
+        Tab::TierList | Tab::Roulette => request_list(s),
+        Tab::ChampSelect => {
+            request_lcu(s);
+            request_builds(s);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------------------------
+
+pub fn open_tab(s: &mut State, tab: Tab) {
+    s.tab = tab;
+    let empty = match tab {
+        Tab::Builds => s.report.is_none() && s.build_load == Load::Idle,
+        Tab::TierList => s.tier_list.is_empty(),
+        Tab::Roulette => s.fun_builds.is_empty(),
+        Tab::ChampSelect => {
+            request_lcu(s);
+            false
+        }
     };
+    if empty {
+        refresh(s);
+    }
+}
+
+/// Rank and patch apply everywhere, so data cached for the other tabs is stale.
+pub fn change_filters(s: &mut State, change: impl FnOnce(&mut State)) {
+    change(s);
+    s.tier_list.clear();
+    s.fun_builds.clear();
+    if matches!(s.tab, Tab::TierList | Tab::Roulette) {
+        request_builds(s);
+    }
+    refresh(s);
+}
+
+fn show_champion(s: &mut State, name: &str, key: &str) {
+    s.champ_name = name.into();
+    s.champ_key = key.into();
+    s.build_index = 0;
+}
+
+pub fn open_build_for(s: &mut State, name: &str, key: &str, role: Role) {
+    show_champion(s, name, key);
     s.vs_name.clear();
     s.vs_key.clear();
-    s.role = if role == Role::All { Role::Top } else { role };
+    s.role = role;
     s.tab = Tab::Builds;
-    s.picker_open = None;
     request_builds(s);
 }
 
-/// Pivots the active build (or LCU live build) to filter against a specific enemy champion.
-pub fn set_matchup_vs(s: &mut State, enemy_name: String, enemy_key: String) {
-    s.vs_name = enemy_name;
-    s.vs_key = if enemy_key.is_empty() {
-        assets::normalize_champion_key(&s.vs_name)
-    } else {
-        enemy_key
-    };
-    s.picker_open = None;
-    if s.tab == Tab::ChampSelect {
-        if let Some(ref local) = s.lcu.local_champion {
-            s.champ_name = local.clone();
-            s.champ_key = assets::normalize_champion_key(local);
-        }
-        if let Some(r) = s.lcu.local_role {
-            s.role = r;
-        }
-    }
+pub fn set_role(s: &mut State, role: Role) {
+    s.role = role;
+    s.build_index = 0;
     request_builds(s);
 }
 
-/// Opens the Visual Champion Picker overlay.
+pub fn set_matchup(s: &mut State, name: &str, key: &str) {
+    s.vs_name = name.into();
+    s.vs_key = key.into();
+    request_builds(s);
+}
+
 pub fn open_picker(s: &mut State, mode: PickerMode) {
+    s.menu = None;
     s.picker_open = Some(mode);
     s.picker_search = TextEdit::new("");
     s.picker_tag = None;
+    s.picker_cursor = 0;
 }
 
-/// Starts a joyful multi-step decelerating roulette spin driven by `Tx::wake_at`.
-pub fn start_roulette_spin(s: &mut State, tx: &mut Tx) {
-    let len = s.fun_builds.len();
-    if len == 0 {
-        return;
+pub fn choose_champion(s: &mut State, mode: PickerMode, name: &str, key: &str) {
+    s.picker_open = None;
+    match mode {
+        PickerMode::Champion => {
+            show_champion(s, name, key);
+            if s.tab != Tab::ChampSelect {
+                s.tab = Tab::Builds;
+            }
+            request_builds(s);
+        }
+        PickerMode::Matchup => set_matchup(s, name, key),
     }
-    if len == 1 {
-        s.roulette_pick = Some(0);
-        s.roulette_anim = RouletteAnim::Idle;
-        return;
-    }
-    // Deterministic-feeling pseudo-random jump that always lands on a fresh champion.
-    let current = s.roulette_pick.unwrap_or(0);
-    s.roulette_seed = s.roulette_seed.wrapping_mul(1103515245).wrapping_add(12345);
-    let mut target = (s.roulette_seed / 17) % len;
-    if target == current {
-        target = (target + 1) % len;
-    }
-    let steps = 11usize;
-    let start_idx = (target + len * 16 - steps) % len;
-    s.roulette_pick = Some(start_idx);
-    let due = tx.clock() + 0.055;
-    s.roulette_anim = RouletteAnim::Spinning {
-        steps_left: steps,
-        next_at: due,
-        target_idx: target,
-    };
-    tx.wake_at(due);
 }
 
-/// Advances the roulette spin state machine on `poll` wakes.
-pub fn tick_roulette(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let RouletteAnim::Spinning {
-        steps_left,
-        next_at,
-        target_idx,
-    } = s.roulette_anim
+pub fn select_build(s: &mut State, index: usize) {
+    // Choosing the pinned build swaps the two sides instead of comparing a build with itself.
+    let previous = s.comparison().is_some().then(|| s.pin(s.build_index)).flatten();
+    s.build_index = index;
+    if previous.is_some() && s.comparison().is_none() {
+        s.pinned = previous;
+    }
+}
+
+pub fn toggle_compare(s: &mut State) {
+    if s.comparing {
+        s.comparing = false;
+        s.pinned = None;
+        return;
+    }
+    let others = s.report.as_ref().map_or(0, |r| r.builds.len());
+    if others == 0 {
+        return;
+    }
+    s.comparing = true;
+    if others > 1 {
+        s.pinned = s.pin(usize::from(s.build_index == 0));
+    } else {
+        s.pinned = s.pin(s.build_index);
+        s.say("Build pinned. Open another champion or role to compare.", true);
+    }
+}
+
+pub fn import(s: &mut State) {
+    // While a new role or matchup loads, the build on screen is about to be replaced.
+    if s.build_load == Load::Loading {
+        return;
+    }
+    let Some(report) = s.shown_report() else { return };
+    let Some(plan) = s
+        .build()
+        .and_then(|b| ImportPlan::new(&report.champion, b, report.spell_duos.first()))
     else {
+        s.say("This build has no complete rune page to import.", false);
+        return;
+    };
+    // Snapshots and scripts run against live data, but must never change someone's League client.
+    if s.is_scene || rune::is_headless() {
+        s.say("Imports are off in headless runs.", false);
+        return;
+    }
+    if s.importing {
+        return;
+    }
+    s.importing = true;
+    s.import_worker.request(plan, |p| import_build(&p));
+}
+
+pub fn check_session(s: &mut State) {
+    let field = |e: &TextEdit| Some(e.text.trim().to_string()).filter(|t| !t.is_empty());
+    let auth = CoachlessAuth { cookie: field(&s.cookie_edit), auth_header: field(&s.header_edit) };
+    // A pasted line break would be an invalid header, not a wrong password.
+    let printable = |v: &Option<String>| v.as_ref().is_none_or(|v| v.chars().all(|c| !c.is_control()));
+    if !auth.is_configured() {
+        s.session = Session::Rejected("Paste a cookie or an authorization header first.".into());
+    } else if !printable(&auth.cookie) || !printable(&auth.auth_header) {
+        s.session = Session::Rejected("That contains a line break. Copy just the value.".into());
+    } else if let Some(dd) = s.dd.clone() {
+        s.session = Session::Checking;
+        s.session_worker.request((dd, auth), |(dd, auth)| {
+            let result = api::check_session(&dd, &auth);
+            (auth, result)
+        });
+    } else {
+        s.session = Session::Rejected("Still loading champion data. Try again in a moment.".into());
+    }
+}
+
+pub fn end_session(s: &mut State) {
+    s.session_worker.cancel();
+    s.auth = CoachlessAuth::default();
+    s.session = Session::None;
+    s.cookie_edit = TextEdit::new("");
+    s.header_edit = TextEdit::new("");
+    change_filters(s, |s| s.scope.extra = 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame-driven work
+// ---------------------------------------------------------------------------------------------
+
+pub fn start_spin(s: &mut State, tx: &mut Tx) {
+    if s.fun_builds.len() < 2 || s.roulette_anim != RouletteAnim::Idle {
+        return;
+    }
+    // A varying number of steps past one full lap always lands somewhere new.
+    let len = s.fun_builds.len();
+    let jitter = (tx.clock() * 1000.0) as usize % (len - 1);
+    let next_at = tx.clock() + 0.03;
+    s.roulette_anim = RouletteAnim::Spinning { steps_left: SPIN_STEPS / len * len + 1 + jitter, next_at };
+    tx.wake_at(next_at);
+}
+
+/// Moves the reel one card. Each step retargets a running spring, so the reel glides and slows
+/// down rather than ticking.
+pub fn tick_spin(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let RouletteAnim::Spinning { steps_left, next_at } = s.roulette_anim else {
         return false;
     };
     if now + 0.002 < next_at {
         tx.wake_at(next_at);
         return false;
     }
-    let len = s.fun_builds.len();
-    if len == 0 || steps_left <= 1 {
-        s.roulette_pick = (len > 0).then_some(target_idx.min(len.saturating_sub(1)));
+    tx.animated();
+    s.roulette_pick = (s.roulette_pick + 1) % s.fun_builds.len().max(1);
+    let left = steps_left - 1;
+    if left == 0 {
         s.roulette_anim = RouletteAnim::Idle;
         return true;
     }
-    let next_left = steps_left - 1;
-    let next_idx = (s.roulette_pick.unwrap_or(0) + 1) % len;
-    s.roulette_pick = Some(next_idx);
-    // Ease-out deceleration curve: crisp 55ms ticks slowing dramatically to 240ms at landing.
-    let progress = 1.0 - (next_left as f64 / 11.0);
-    let delay = 0.055 + 0.195 * progress * progress;
-    let due = now + delay;
-    s.roulette_anim = RouletteAnim::Spinning {
-        steps_left: next_left,
-        next_at: due,
-        target_idx,
-    };
-    tx.wake_at(due);
+    let done = 1.0 - (left as f64 / (SPIN_STEPS as f64 + 4.0)).min(1.0);
+    let next_at = now + 0.06 + 0.26 * done.powi(3);
+    s.roulette_anim = RouletteAnim::Spinning { steps_left: left, next_at };
+    tx.wake_at(next_at);
     true
 }
 
-/// Handles periodic LCU auto-polling cleanly via `Tx::wake_at` ONLY while on the Live Champ Select tab.
-pub fn tick_lcu_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+/// Polls the League client only while its tab is open.
+fn tick_lcu(s: &mut State, now: f64, tx: &mut Tx) {
     if s.is_scene || s.tab != Tab::ChampSelect {
         s.lcu_next_poll = None;
-        return false;
+        return;
     }
-    let due = match s.lcu_next_poll {
-        Some(d) => d,
-        None => {
-            let next = now + 3.0;
-            s.lcu_next_poll = Some(next);
-            tx.wake_at(next);
-            return false;
-        }
-    };
+    let due = *s.lcu_next_poll.get_or_insert(now + LCU_POLL_SECONDS);
     if now + 0.01 < due {
         tx.wake_at(due);
-        return false;
+        return;
     }
-    let next = now + 3.0;
+    let next = now + LCU_POLL_SECONDS;
     s.lcu_next_poll = Some(next);
     tx.wake_at(next);
-    if !s.loading {
-        request_lcu(s);
+    request_lcu(s);
+}
+
+fn tick_toast(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let Some(toast) = &mut s.toast else {
+        return false;
+    };
+    let until = *toast.until.get_or_insert(now + TOAST_SECONDS);
+    if now < until {
+        if !s.is_scene {
+            tx.wake_at(until);
+        }
+        return false;
     }
-    false
+    s.toast = None;
+    tx.animated();
+    true
 }
 
-/// Renders a real Riot square champion portrait with subtle rim border and graceful initials fallback.
-pub fn champ_portrait(
-    store: &AssetStore,
-    dd_ver: &str,
-    champ_key: &str,
-    champ_name: &str,
-    size: f32,
-    radius: f32,
-    border_color: Color,
-    p: &Palette,
-) -> El {
-    let img = store.champion_portrait(dd_ver, champ_key);
-    let inner = if let Some(px) = assets::ready_pixels(&img) {
-        el().w_full()
-            .h_full()
-            .radius(radius)
-            .pixels_fit(px, SurfaceFit::Fill)
-    } else {
-        el().w_full()
-            .h_full()
-            .radius(radius)
-            .fill(p.surface2)
-            .center()
-            .child(
-                text(theme::initials(champ_name))
-                    .font(if size >= 44.0 { ty::CARD_TITLE } else { ty::LABEL_STRONG })
-                    .color(p.text_muted),
-            )
+/// Follows the draft: loads a build when the player's champion, role or lane opponent changes.
+fn apply_lcu(s: &mut State, lcu: LcuState) {
+    let changed = lcu.local_champion != s.lcu.local_champion
+        || lcu.local_role != s.lcu.local_role
+        || lcu.lane_opponent != s.lcu.lane_opponent;
+    s.lcu = lcu;
+    let Some(name) = s.lcu.local_champion.clone().filter(|_| changed) else {
+        return;
     };
-    el().size(size, size)
-        .radius(radius)
-        .clip_rounded(radius)
-        .fill(p.surface2)
-        .border(1.0, border_color)
-        .child(inner)
-}
-
-/// Renders a real Riot item icon inside a sleek obsidian socket frame.
-pub fn item_icon_tile(
-    store: &AssetStore,
-    dd_ver: &str,
-    item_id: i64,
-    item_name: &str,
-    size: f32,
-    border_color: Color,
-    p: &Palette,
-) -> El {
-    let radius = (size * 0.22).clamp(6.0, 10.0);
-    let img = store.item_icon(dd_ver, item_id);
-    let inner = if let Some(px) = assets::ready_pixels(&img) {
-        el().w_full()
-            .h_full()
-            .radius(radius)
-            .pixels_fit(px, SurfaceFit::Fill)
-    } else {
-        el().w_full()
-            .h_full()
-            .radius(radius)
-            .fill(p.surface2)
-            .center()
-            .child(text(theme::initials(item_name)).font(ty::MICRO).color(p.text_muted))
-    };
-    el().size(size, size)
-        .radius(radius)
-        .clip_rounded(radius)
-        .fill(p.bg)
-        .border(1.0, border_color)
-        .shadow(3.0, 10.0, p.shadow)
-        .child(inner)
-}
-
-/// Renders a real Riot rune or keystone icon in a crisp circular frame (with optional gold glow for keystones).
-pub fn rune_icon_circle(
-    store: &AssetStore,
-    icon_path: &str,
-    name: &str,
-    size: f32,
-    is_keystone: bool,
-    p: &Palette,
-) -> El {
-    let r = size * 0.5;
-    let img = store.rune_icon(icon_path);
-    let pad = if is_keystone { 3.0 } else { 2.0 };
-    let inner = if let Some(px) = assets::ready_pixels(&img) {
-        el().w_full()
-            .h_full()
-            .pixels_fit(px, SurfaceFit::Fit)
-    } else {
-        el().w_full()
-            .h_full()
-            .center()
-            .child(text(theme::initials(name)).font(ty::MICRO).color(p.gold))
-    };
-
-    let mut frame = el()
-        .size(size, size)
-        .radius(r)
-        .padding(pad)
-        .center()
-        .fill(if is_keystone { p.surface2 } else { p.bg })
-        .border(if is_keystone { 1.5 } else { 1.0 }, if is_keystone { p.gold_border } else { p.border_strong })
-        .child(inner);
-
-    if is_keystone {
-        frame = frame
-            .radial_gradient(
-                [0.5, 0.5],
-                size * 0.65,
-                [(0.0, Color::srgba(0xD4AF6A38)), (1.0, Color::TRANSPARENT)],
-            )
-            .shadow(4.0, 14.0, Color::srgba(0xD4AF6A28));
+    let key = assets::normalize_champion_key(&name);
+    show_champion(s, &name, &key);
+    if let Some(role) = s.lcu.local_role {
+        s.role = role;
     }
-    frame
+    s.vs_name = s.lcu.lane_opponent.clone().unwrap_or_default();
+    s.vs_key = assets::normalize_champion_key(&s.vs_name);
+    request_builds(s);
 }
 
-/// Renders a real Riot summoner spell icon in a clean rounded socket.
-pub fn spell_icon_tile(
-    store: &AssetStore,
-    dd_ver: &str,
-    spell_key: &str,
-    spell_name: &str,
-    size: f32,
-    p: &Palette,
-) -> El {
-    let radius = (size * 0.22).clamp(5.0, 8.0);
-    let img = store.summoner_spell_icon(dd_ver, spell_key);
-    let inner = if let Some(px) = assets::ready_pixels(&img) {
-        el().w_full()
-            .h_full()
-            .radius(radius)
-            .pixels_fit(px, SurfaceFit::Fill)
-    } else {
-        el().w_full()
-            .h_full()
-            .radius(radius)
-            .fill(p.surface2)
-            .center()
-            .child(text(theme::initials(spell_name)).font(ty::MICRO).color(p.text_muted))
-    };
-    el().size(size, size)
-        .radius(radius)
-        .clip_rounded(radius)
-        .fill(p.surface2)
-        .border(1.0, p.border_strong)
-        .child(inner)
-}
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = s.assets_dirty.swap(false, Ordering::AcqRel);
+    changed |= tick_spin(s, now, tx);
+    tick_lcu(s, now, tx);
 
-/// Renders a real Riot StatMod shard icon by its display name.
-pub fn shard_icon_circle(store: &AssetStore, shard_name: &str, size: f32, p: &Palette) -> El {
-    let r = size * 0.5;
-    let img = store.stat_shard_icon_by_name(shard_name);
-    let inner = if let Some(px) = assets::ready_pixels(&img) {
-        el().w_full()
-            .h_full()
-            .pixels_fit(px, SurfaceFit::Fit)
-    } else {
-        el().w_full()
-            .h_full()
-            .center()
-            .child(text(theme::initials(shard_name)).font(ty::MICRO).color(p.gold))
-    };
-    el().size(size, size)
-        .radius(r)
-        .padding(2.0)
-        .fill(p.surface2)
-        .border(1.0, p.gold_border)
-        .center()
-        .child(inner)
-}
-
-/// Horizontal segmented lane/role bar with crisp native SVG role icons.
-pub fn role_segmented_bar(
-    prefix: &str,
-    roles: &[Role],
-    active_role: Role,
-    p: &Palette,
-    on_select: impl Fn(&mut State, Role) + Clone + 'static,
-) -> El {
-    let mut bar = row()
-        .gap(3.0)
-        .padding(3.0)
-        .radius(10.0)
-        .fill(p.surface1)
-        .border(1.0, p.border);
-
-    for &r in roles {
-        let active = active_role == r;
-        let cb = on_select.clone();
-        let fg = if active { p.text } else { p.text_muted };
-        let ic_col = if active { p.gold } else { p.text_faint };
-        bar = bar.child(
-            row()
-                .key(format!("{prefix}-{}", r.label()))
-                .role("button")
-                .items_center()
-                .gap(6.0)
-                .px(10.0)
-                .py(6.5)
-                .radius(7.0)
-                .fill(if active { p.surface3 } else { Color::TRANSPARENT })
-                .border(1.0, if active { p.border_strong } else { Color::TRANSPARENT })
-                .hover(if active { Color::TRANSPARENT } else { p.hover })
-                .press(p.press)
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| cb(st, r))
-                .child(assets::role_icon_el(r, 14.0, ic_col))
-                .child(text(r.label()).font(if active { ty::LABEL_STRONG } else { ty::LABEL }).color(fg)),
-        );
-    }
-    bar
-}
-
-fn nav_item(
-    key: &str,
-    label: &str,
-    ic: &'static rune::Icon,
-    active: bool,
-    badge: Option<El>,
-    p: &Palette,
-    on_click: impl Fn(&mut State) + 'static,
-) -> El {
-    let mut content = row()
-        .key(key)
-        .role("button")
-        .w_full()
-        .items_center()
-        .gap(10.0)
-        .px(11.0)
-        .py(9.5)
-        .radius(9.0)
-        .fill(if active { p.surface2 } else { Color::TRANSPARENT })
-        .border(1.0, if active { p.border_strong } else { Color::TRANSPARENT })
-        .hover(if active { Color::TRANSPARENT } else { p.hover })
-        .press(p.press)
-        .cursor(Cursor::Pointer)
-        .on_press(on_click)
-        .child(
-            el().w(3.0)
-                .h(16.0)
-                .radius(2.0)
-                .fill(if active { p.gold } else { Color::TRANSPARENT }),
-        )
-        .child(assets::ui_icon_el(
-            ic,
-            16.0,
-            if active { p.gold } else { p.text_faint },
-        ))
-        .child(
-            text(label)
-                .font(if active { ty::LABEL_STRONG } else { ty::LABEL })
-                .color(if active { p.text } else { p.text_muted })
-                .grow(1.0)
-                .truncate(),
-        );
-    if let Some(b) = badge {
-        content = content.child(b);
-    }
-    content
-}
-
-fn view_sidebar(s: &State, p: &Palette) -> El {
-    let patch_str = s
-        .dd
-        .as_ref()
-        .map(|d| format!("v{}", d.patch_label))
-        .unwrap_or_else(|| "Sync...".into());
-
-    let (lcu_dot, lcu_label, lcu_fg) = if s.lcu.in_champ_select {
-        (p.gold, "In Champ Select", p.gold_bright)
-    } else if s.lcu.connected {
-        (p.emerald, "League Connected", p.emerald)
-    } else {
-        (p.text_faint, "League Offline", p.text_faint)
-    };
-
-    let lcu_nav_badge = s
-        .lcu
-        .in_champ_select
-        .then(|| micro_pill("LIVE", p.gold_bright, p.gold_soft, p.gold_border));
-
-    let mut rank_row = row()
-        .w_full()
-        .gap(3.0)
-        .padding(3.0)
-        .radius(9.0)
-        .fill(p.surface1)
-        .border(1.0, p.border);
-
-    for rk in RankBracket::ALL_OPTS {
-        let active = s.rank == rk;
-        rank_row = rank_row.child(
-            el().key(format!("rk-{}", rk.label()))
-                .role("button")
-                .grow(1.0)
-                .py(6.0)
-                .center()
-                .radius(6.5)
-                .fill(if active { p.surface3 } else { Color::TRANSPARENT })
-                .border(1.0, if active { p.gold_border } else { Color::TRANSPARENT })
-                .hover(if active { Color::TRANSPARENT } else { p.hover })
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| {
-                    st.rank = rk;
-                    match st.tab {
-                        Tab::Builds => request_builds(st),
-                        Tab::TierList => request_tier_list(st),
-                        Tab::OffMeta => request_fun_builds(st),
-                        Tab::ChampSelect => request_lcu(st),
+    if let Some(result) = s.build_worker.take() {
+        changed = true;
+        s.build_load = Load::Idle;
+        match result {
+            BuildResult::Meta(meta, auth) => match *meta {
+                Ok(dd) => {
+                    if auth.is_configured() {
+                        s.auth = auth;
+                        s.session = Session::FromEnv;
                     }
-                })
-                .child(
-                    text(match rk {
-                        RankBracket::EmeraldPlus => "Em+",
-                        RankBracket::DiamondPlus => "Dia+",
-                        RankBracket::All => "All",
-                    })
-                    .font(if active { ty::LABEL_STRONG } else { ty::LABEL })
-                    .color(if active { p.gold_bright } else { p.text_muted }),
-                ),
-        );
+                    s.dd = Some(Arc::new(dd));
+                    request_builds(s);
+                    if s.tab != Tab::Builds {
+                        refresh(s);
+                    }
+                }
+                Err(e) => s.build_error = Some(e),
+            },
+            BuildResult::Report(Ok(report)) => {
+                s.champ_name = report.champion.clone();
+                s.champ_key = report.champion_key.clone();
+                s.report = Some(report);
+                tx.animated();
+            }
+            BuildResult::Report(Err(e)) => s.build_error = Some(e),
+        }
     }
-
-    col()
-        .w(224.0)
-        .h_full()
-        .px(12.0)
-        .py(18.0)
-        .gap(16.0)
-        .fill(p.sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border)
-        // Brand Header
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .px(4.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(9.0)
-                        .child(
-                            el().size(28.0, 28.0)
-                                .radius(8.0)
-                                .fill(p.gold)
-                                .gradient(p.gold_bright, p.gold)
-                                .shadow(3.0, 12.0, Color::srgba(0xD4AF6A44))
-                                .center()
-                                .child(
-                                    text("C")
-                                        .font(ty::CARD_TITLE)
-                                        .color(Color::srgb(0x0A0B0F)),
-                                ),
-                        )
-                        .child(
-                            col()
-                                .gap(1.0)
-                                .child(text("Coachless").font(ty::CARD_TITLE).color(p.text))
-                                .child(text("League WPA").font(ty::MICRO).color(p.text_faint)),
-                        ),
-                )
-                .child(micro_pill(patch_str, p.gold, p.gold_soft, p.gold_border)),
-        )
-        // Quick Champion Picker Launcher
-        .child(
-            row()
-                .key("sidebar-browse-champs")
-                .role("button")
-                .w_full()
-                .items_center()
-                .justify_between()
-                .px(11.0)
-                .py(8.5)
-                .radius(9.0)
-                .fill(p.surface1)
-                .border(1.0, p.border_strong)
-                .hover(p.hover)
-                .hover_border(p.gold_border)
-                .press(p.press)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut State| open_picker(st, PickerMode::Champion))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(assets::ui_icon_el(&assets::icons::SEARCH, 14.0, p.text_muted))
-                        .child(text("Browse Champions").font(ty::LABEL).color(p.text_muted)),
-                )
-                .child(micro_pill("/", p.text_faint, p.surface2, p.border)),
-        )
-        // Main Navigation
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    el().px(6.0)
-                        .pb(4.0)
-                        .child(text("NAVIGATION").font(ty::MICRO).color(p.text_faint)),
-                )
-                .child(nav_item(
-                    "nav-builds",
-                    "Builds & Matchups",
-                    &assets::icons::SWORDS,
-                    s.tab == Tab::Builds,
-                    None,
-                    p,
-                    |st| {
-                        st.tab = Tab::Builds;
-                        if st.builds.is_none() && !st.is_scene {
-                            request_builds(st);
-                        }
-                    },
-                ))
-                .child(nav_item(
-                    "nav-fun",
-                    "Off-Meta Roulette",
-                    &assets::icons::DICE,
-                    s.tab == Tab::OffMeta,
-                    None,
-                    p,
-                    |st| {
-                        st.tab = Tab::OffMeta;
-                        if st.fun_builds.is_empty() && !st.is_scene {
-                            request_fun_builds(st);
-                        }
-                    },
-                ))
-                .child(nav_item(
-                    "nav-tl",
-                    "Tier List",
-                    &assets::icons::TROPHY,
-                    s.tab == Tab::TierList,
-                    None,
-                    p,
-                    |st| {
-                        st.tab = Tab::TierList;
-                        if st.tier_list.is_empty() && !st.is_scene {
-                            request_tier_list(st);
-                        }
-                    },
-                ))
-                .child(nav_item(
-                    "nav-lcu",
-                    "Champ Select",
-                    &assets::icons::BOLT,
-                    s.tab == Tab::ChampSelect,
-                    lcu_nav_badge,
-                    p,
-                    |st| {
-                        st.tab = Tab::ChampSelect;
-                        if !st.is_scene {
-                            request_lcu(st);
-                        }
-                    },
-                )),
-        )
-        .child(el().grow(1.0))
-        // Footer: LCU Beacon & Rank Bracket
-        .child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .pt(14.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(8.0)
-                        .px(9.0)
-                        .py(7.0)
-                        .radius(8.0)
-                        .fill(p.surface1)
-                        .border(1.0, p.border)
-                        .child(el().size(7.0, 7.0).radius(4.0).fill(lcu_dot))
-                        .child(text(lcu_label).font(ty::LABEL).color(lcu_fg).truncate()),
-                )
-                .child(
-                    el().px(4.0)
-                        .child(text("RANK BRACKET").font(ty::MICRO).color(p.text_faint)),
-                )
-                .child(rank_row),
-        )
+    if let Some(result) = s.list_worker.take() {
+        changed = true;
+        s.list_load = Load::Idle;
+        match result {
+            ListResult::Tier(Ok(rows)) => s.tier_list = rows,
+            ListResult::Fun(Ok(rows)) => {
+                s.roulette_pick = 0;
+                s.fun_builds = rows;
+            }
+            ListResult::Tier(Err(e)) | ListResult::Fun(Err(e)) => s.list_error = Some(e),
+        }
+    }
+    if let Some(lcu) = s.lcu_worker.take() {
+        changed = true;
+        apply_lcu(s, lcu);
+    }
+    if let Some(result) = s.import_worker.take() {
+        changed = true;
+        s.importing = false;
+        tx.animated();
+        match result {
+            Ok(Imported { spells: true }) => s.say("Runes and summoner spells imported.", true),
+            Ok(Imported { spells: false }) => {
+                s.say("Runes imported. Spells can be set once you're in champ select.", true);
+            }
+            Err(e) => s.say(e, false),
+        }
+    }
+    if let Some((auth, result)) = s.session_worker.take() {
+        changed = true;
+        match result {
+            Ok(()) => {
+                s.auth = auth;
+                s.session = Session::Active;
+                s.settings_open = false;
+                s.cookie_edit = TextEdit::new("");
+                s.header_edit = TextEdit::new("");
+                tx.animated();
+                s.say("Pro session active until you close the app.", true);
+                change_filters(s, |_| {});
+            }
+            Err(e) => s.session = Session::Rejected(e),
+        }
+    }
+    changed | tick_toast(s, now, tx)
 }
 
-/// Top-level Rune view function composing the sidebar, active stage, and optional Champion Picker modal.
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
-    let p = palette();
+// ---------------------------------------------------------------------------------------------
+// Root view
+// ---------------------------------------------------------------------------------------------
 
-    let stage_content = match s.tab {
-        Tab::Builds => builds::view_builds_tab(s, &p),
-        Tab::OffMeta => roulette::view_roulette_tab(s, &p),
-        Tab::TierList => tierlist::view_tierlist_tab(s, &p),
-        Tab::ChampSelect => lcu_view::view_lcu_tab(s, &p),
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let tint_key = match s.tab {
+        Tab::Builds => Some(s.champ_key.as_str()),
+        Tab::ChampSelect => s.lcu.local_champion.is_some().then_some(s.champ_key.as_str()),
+        Tab::Roulette => s.fun_builds.get(s.roulette_pick).map(|b| b.champion_key.as_str()),
+        Tab::TierList => None,
+    };
+    let c = Ctx {
+        s,
+        p: theme::palette(tint_key.and_then(|k| {
+            // The tint is worked out while the splash loads, so ask for it on every page.
+            s.assets.champion_centered_splash(k)?;
+            s.assets.tint(k)
+        })),
+        w: cx.window_width(),
+        h: cx.window_height(),
+    };
+    let stage = match s.tab {
+        Tab::Builds => builds::view(&c),
+        Tab::TierList => tierlist::view(&c),
+        Tab::Roulette => roulette::view(&c),
+        Tab::ChampSelect => lcu_view::view(&c),
     };
 
     let mut root = el()
-        .key("app-root")
+        .key("root")
         .w_full()
         .h_full()
-        .fill(p.bg)
-        .motion(motion::SNAPPY)
+        .fill(c.p.bg)
         .child(
-            row()
+            col()
+                .key(format!("stage-{}", s.tab.label()))
                 .w_full()
                 .h_full()
-                .child(view_sidebar(s, &p))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .h_full()
-                        .px(24.0)
-                        .py(20.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(stage_content),
-                ),
-        );
-
-    if let Some(mode) = s.picker_open {
-        root = root.child(picker::view_picker_overlay(s, mode, &p));
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(stage)
+                .transition(Transition::none()),
+        )
+        .child(chrome::titlebar(&c, cx.chrome_insets().trailing));
+    if let Some(menu) = s.menu {
+        root = root.child(chrome::menu(&c, menu));
     }
-
+    if let Some(mode) = s.picker_open {
+        root = root.child(picker::view(&c, mode));
+    }
+    if s.settings_open {
+        root = root.child(settings::view(&c));
+    }
+    if let Some(toast) = &s.toast {
+        root = root.child(chrome::toast(&c, toast));
+    }
     root
 }
 
-/// Helper for rendering an iconic splash art backdrop with directional obsidian gradient scrim.
-pub fn splash_backdrop(
-    store: &AssetStore,
-    champ_key: &str,
-    radius: f32,
-    p: &Palette,
-) -> El {
-    let splash = store.champion_centered_splash(champ_key);
-    let mut layer = el()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .radius(radius)
-        .clip_rounded(radius)
-        .fill(p.surface2);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenes;
 
-    if let Some(px) = assets::ready_pixels(&splash) {
-        layer = layer.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(px, SurfaceFit::Fill)
-                .surface_anchor(Align::Center, Align::Center),
-        );
+    fn demo() -> State {
+        let mut s = State::default();
+        scenes::builds(&mut s);
+        s
     }
 
-    // Left-to-right directional obsidian scrim (PI/2 = left-to-right in CSS angle convention)
-    // keeps foreground text >10:1 contrast on the left while letting Riot splash art shine vibrantly.
-    layer
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .linear_gradient(
-                    std::f32::consts::FRAC_PI_2,
-                    [
-                        (0.0, Color::srgba(0x090A0FE8)),
-                        (0.34, Color::srgba(0x090A0FAD)),
-                        (0.66, Color::srgba(0x090A0F38)),
-                        (1.0, Color::srgba(0x090A0F24)),
-                    ],
-                ),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .gradient(Color::srgba(0x090A0F00), Color::srgba(0x090A0F88)),
-        )
+    fn open_jax(s: &mut State) {
+        choose_champion(s, PickerMode::Champion, "Jax", "Jax");
+        s.report = Some(scenes::jax_report());
+    }
+
+    fn pinned_name(s: &State) -> Option<String> {
+        s.comparison().map(|p| format!("{} {}", p.champion, p.build.keystone))
+    }
+
+    #[test]
+    fn comparing_a_single_build_waits_for_a_second_champion() {
+        let mut s = demo();
+        assert_eq!(s.report.as_ref().unwrap().builds.len(), 1);
+        toggle_compare(&mut s);
+        assert!(s.comparing && s.comparison().is_none());
+        open_jax(&mut s);
+        assert_eq!(pinned_name(&s).as_deref(), Some("Kog'Maw Lethal Tempo"));
+        toggle_compare(&mut s);
+        assert!(s.pinned.is_none());
+    }
+
+    #[test]
+    fn numbers_never_show_under_another_champions_name() {
+        let mut s = demo();
+        assert!(s.build().is_some());
+        choose_champion(&mut s, PickerMode::Champion, "Jax", "Jax");
+        assert!(s.shown_report().is_none() && s.build().is_none());
+        import(&mut s);
+        assert!(!s.importing);
+    }
+
+    #[test]
+    fn choosing_the_pinned_build_swaps_sides() {
+        let mut s = demo();
+        open_jax(&mut s);
+        toggle_compare(&mut s);
+        let first = s.pin(0).unwrap().build.first_item_id;
+        let second = s.pin(1).unwrap().build.first_item_id;
+        assert_eq!(s.comparison().unwrap().build.first_item_id, second);
+        select_build(&mut s, 1);
+        assert_eq!(s.build().unwrap().first_item_id, second);
+        assert_eq!(s.comparison().unwrap().build.first_item_id, first);
+    }
+
+    #[test]
+    fn draft_changes_reload_only_when_something_relevant_changed() {
+        let mut s = demo();
+        let draft = |enemy: &str| LcuState {
+            connected: true,
+            in_champ_select: true,
+            local_champion: Some("Jax".into()),
+            local_role: Some(Role::Top),
+            lane_opponent: Some(enemy.into()),
+            ..Default::default()
+        };
+        apply_lcu(&mut s, draft("Aatrox"));
+        assert_eq!((s.champ_key.as_str(), s.vs_key.as_str(), s.role), ("Jax", "Aatrox", Role::Top));
+        // The player picks another opponent by hand; the next identical poll must not undo it.
+        set_matchup(&mut s, "Fiora", "Fiora");
+        apply_lcu(&mut s, draft("Aatrox"));
+        assert_eq!(s.vs_key, "Fiora");
+    }
+
+    #[test]
+    fn pasted_line_breaks_are_rejected_before_any_request() {
+        let mut s = demo();
+        check_session(&mut s);
+        assert!(matches!(s.session, Session::Rejected(_)));
+        s.cookie_edit = TextEdit::new("session=a\nb");
+        check_session(&mut s);
+        assert!(matches!(&s.session, Session::Rejected(m) if m.contains("line break")));
+        assert!(!s.auth.is_configured());
+    }
 }

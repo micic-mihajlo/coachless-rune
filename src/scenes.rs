@@ -1,0 +1,249 @@
+//! Named states for headless snapshots, built from recorded Coachless and Riot responses.
+
+use serde_json::Value;
+use std::sync::Arc;
+
+use rune::TextEdit;
+
+use crate::api::{parse_builds, parse_metadata, parse_slot, parse_tier_list};
+use crate::coachless::{BuildReport, DDragonData, FunBuildEntry, Pro, RecommendedBuild, Role, Slot};
+use crate::lcu::{DraftSlot, LcuState};
+use crate::ui::{Load, Menu, PickerMode, Session, State, Tab, open_picker, toggle_compare};
+
+pub const ALL: &[(&str, fn(&mut State))] = &[
+    ("demo", builds),
+    ("matchup", matchup),
+    ("pro", pro),
+    ("compare", compare),
+    ("tierlist", tier_list),
+    ("roulette", roulette),
+    ("lcu", champ_select),
+    ("standby", standby),
+    ("picker", picker),
+    ("patches", patches),
+    ("settings", settings),
+    ("empty", empty_role),
+    ("error", error),
+];
+
+pub fn fixture(name: &str) -> Value {
+    let raw = match name {
+        "meta" => include_str!("fixtures/meta.json"),
+        "kogmaw_bot" => include_str!("fixtures/kogmaw_bot.json"),
+        "jax_top" => include_str!("fixtures/jax_top.json"),
+        "tierlist" => include_str!("fixtures/tierlist.json"),
+        _ => panic!("no fixture named {name}"),
+    };
+    serde_json::from_str(raw).expect("fixture is valid JSON")
+}
+
+pub fn demo_metadata() -> DDragonData {
+    let meta = fixture("meta");
+    parse_metadata(
+        meta["version"].as_str().unwrap_or_default().into(),
+        serde_json::from_value(meta["patches"].clone()).expect("fixture has patches"),
+        &meta["champions"],
+        &meta["items"],
+        &meta["runes"],
+        &meta["spells"],
+    )
+    .expect("fixture metadata parses")
+}
+
+fn report(name: &str, champion: &str, role: Role) -> BuildReport {
+    let dd = demo_metadata();
+    let data = fixture(name);
+    let (id, champion) = dd.resolve_champion(champion).expect("fixture champion exists");
+    let slots = [
+        (Slot::First, "first"),
+        (Slot::Boots, "boots"),
+        (Slot::Second, "second"),
+        (Slot::Third, "third"),
+        (Slot::Late, "late"),
+    ];
+    BuildReport {
+        champion,
+        champion_key: dd.champ_key(id),
+        champion_title: dd.champ_title(id),
+        role,
+        patch: "16.24".into(),
+        rank: "Emerald+".into(),
+        slots: slots.map(|(slot, key)| parse_slot(&dd, slot, &data["slots"][key])).into(),
+        ..parse_builds(&dd, &data["builds"])
+    }
+}
+
+pub fn jax_report() -> BuildReport {
+    report("jax_top", "Jax", Role::Top)
+}
+
+fn base(s: &mut State, tab: Tab) {
+    s.is_scene = true;
+    s.build_load = Load::Idle;
+    s.tab = tab;
+    s.dd = Some(Arc::new(demo_metadata()));
+}
+
+fn show(s: &mut State, report: BuildReport) {
+    s.champ_name = report.champion.clone();
+    s.champ_key = report.champion_key.clone();
+    s.role = report.role;
+    s.report = Some(report);
+}
+
+pub fn builds(s: &mut State) {
+    base(s, Tab::Builds);
+    show(s, report("kogmaw_bot", "Kog'Maw", Role::Bot));
+}
+
+fn matchup(s: &mut State) {
+    builds(s);
+    s.vs_name = "Draven".into();
+    s.vs_key = "Draven".into();
+    if let Some(r) = &mut s.report {
+        r.vs = Some("Draven".into());
+        r.matchup = Some(Pro::Locked);
+    }
+}
+
+fn pro(s: &mut State) {
+    matchup(s);
+    s.session = Session::Active;
+    s.auth.auth_header = Some("scene".into());
+    if let Some(r) = &mut s.report {
+        r.matchup = Some(Pro::Ready(()));
+        r.skills = Pro::Ready(vec![1, 0, 2, 1, 1, 3, 1, 0, 1, 0, 3, 0, 0, 2, 2, 3, 2, 2]);
+    }
+}
+
+fn compare(s: &mut State) {
+    base(s, Tab::Builds);
+    show(s, jax_report());
+    toggle_compare(s);
+}
+
+pub fn tier_list(s: &mut State) {
+    base(s, Tab::TierList);
+    let rows = fixture("tierlist");
+    s.tier_list = parse_tier_list(
+        &demo_metadata(),
+        Role::All,
+        rows.as_array().map(Vec::as_slice).unwrap_or_default(),
+    );
+}
+
+fn roulette(s: &mut State) {
+    base(s, Tab::Roulette);
+    let dd = demo_metadata();
+    let builds: Vec<RecommendedBuild> = [
+        report("kogmaw_bot", "Kog'Maw", Role::Bot).builds,
+        jax_report().builds,
+    ]
+    .concat();
+    let picks = [
+        ("Singed", Role::Top, 53.2, 1.4, 7890),
+        ("Zilean", Role::Mid, 52.9, 0.6, 3410),
+        ("Cho'Gath", Role::Mid, 53.8, 0.8, 4120),
+        ("Viego", Role::Mid, 51.6, 0.9, 4610),
+        ("Ahri", Role::Support, 51.9, 0.5, 3180),
+        ("Nautilus", Role::Mid, 52.4, 0.4, 3020),
+        ("Jinx", Role::Mid, 51.2, 0.3, 3350),
+        ("Orianna", Role::Support, 51.4, 0.4, 3240),
+        ("Aatrox", Role::Jungle, 51.1, 0.7, 5230),
+    ];
+    s.fun_builds = picks
+        .iter()
+        .zip(builds.iter().cycle())
+        .filter_map(|(&(name, role, winrate, pick_rate, games), b)| {
+            let (id, champion) = dd.resolve_champion(name)?;
+            Some(FunBuildEntry {
+                champion,
+                champion_key: dd.champ_key(id),
+                role,
+                winrate,
+                pick_rate,
+                games,
+                keystone: b.keystone.clone(),
+                keystone_icon: b.keystone_icon.clone(),
+                first_item: b.first_item.clone(),
+                first_item_id: b.first_item_id,
+                second_item: b.second_item.clone(),
+                second_item_id: b.second_item_id,
+            })
+        })
+        .collect();
+    s.roulette_pick = 2;
+}
+
+fn champ_select(s: &mut State) {
+    matchup(s);
+    s.tab = Tab::ChampSelect;
+    let dd = demo_metadata();
+    let team = |names: [&str; 5], local: Option<usize>| -> Vec<DraftSlot> {
+        names
+            .iter()
+            .zip(Role::ALL_PLAYABLE)
+            .enumerate()
+            .map(|(i, (name, role))| {
+                let picked = dd.resolve_champion(name);
+                DraftSlot {
+                    champion_id: picked.as_ref().map_or(0, |c| c.0),
+                    champion_key: picked.as_ref().map(|c| dd.champ_key(c.0)),
+                    champion_name: picked.map_or_else(|| "Picking".into(), |c| c.1),
+                    role: Some(role),
+                    is_local: local == Some(i),
+                }
+            })
+            .collect()
+    };
+    s.lcu = LcuState {
+        connected: true,
+        in_champ_select: true,
+        local_champion: Some("Kog'Maw".into()),
+        local_role: Some(Role::Bot),
+        lane_opponent: Some("Draven".into()),
+        allies: team(["Aatrox", "Viego", "Ahri", "Kog'Maw", "Thresh"], Some(3)),
+        enemies: team(["Jax", "Lee Sin", "", "Draven", "Nautilus"], None),
+        ..Default::default()
+    };
+}
+
+fn standby(s: &mut State) {
+    base(s, Tab::ChampSelect);
+}
+
+fn picker(s: &mut State) {
+    builds(s);
+    open_picker(s, PickerMode::Champion);
+}
+
+fn patches(s: &mut State) {
+    builds(s);
+    s.menu = Some(Menu::Patch);
+}
+
+fn settings(s: &mut State) {
+    builds(s);
+    s.settings_open = true;
+    s.cookie_edit = TextEdit::new("not-a-real-cookie");
+    s.session = Session::Rejected("Coachless didn't accept this session. Sign in again and copy a fresh one.".into());
+}
+
+fn empty_role(s: &mut State) {
+    builds(s);
+    s.role = Role::Jungle;
+    if let Some(r) = &mut s.report {
+        r.role = Role::Jungle;
+        r.builds.clear();
+        r.slots.clear();
+        r.available_roles = vec![
+            crate::coachless::RoleSummary { role: Role::Bot, winrate: 52.8, games: 114_856 },
+            crate::coachless::RoleSummary { role: Role::Mid, winrate: 50.9, games: 21_400 },
+        ];
+    }
+}
+
+fn error(s: &mut State) {
+    base(s, Tab::Builds);
+    s.build_error = Some("Can't reach Coachless. Check your connection.".into());
+}

@@ -1,904 +1,657 @@
-//! Builds & Matchups view: full-bleed Champion Splash Art hero banner, real Item progression,
-//! glowing Keystone & Rune trees, Summoner Spell duos, Stat Shards, and WPA impact bars.
+//! Builds: champion hero, build path, rune page, spells, skill order, and every slot by WPA.
 
-use rune::{Cursor, El, col, el, row, text};
+use rune::{Align, Color, El, GridTrack, col, el, row, text};
 
-use crate::assets;
-use crate::coachless::{BuildReport, RecommendedBuild, Role};
-use crate::ui::theme::{
-    Palette, card, format_games, micro_pill, pill, tier_badge, ty, wpa_color, wr_color,
+use super::chrome::{TITLEBAR_H, unlock_button};
+use super::compare;
+use super::parts::{Ctx, describe, ringed};
+use super::theme::{
+    button, empty_state, games, heading, icon_button, notice, panel, pressable, primary_button,
+    selection_pill, ty, wpa, wpa_color,
 };
-use crate::ui::{
-    PickerMode, State, champ_portrait, item_icon_tile, open_picker, request_builds,
-    role_segmented_bar, rune_icon_circle, shard_icon_circle, spell_icon_tile, splash_backdrop,
+use super::{
+    Load, PickerMode, State, import, open_picker, request_builds, select_build, set_matchup,
+    set_role, toggle_compare,
+};
+use crate::assets::{icons, role_icon_el, ui_icon_el};
+use crate::coachless::{
+    BuildReport, Pro, RecommendedBuild, Role, SHARD_ROWS, Slot, SlotItems, Stat, shard_icon,
 };
 
-/// Renders the full Builds & Matchups tab with role bar, visual champion/matchup triggers, and report.
-pub fn view_builds_tab(s: &State, p: &Palette) -> El {
-    let roles = role_segmented_bar("brole", &Role::ALL_PLAYABLE, s.role, p, |st, r| {
-        st.role = r;
-        request_builds(st);
-    });
+const ALTERNATIVES: usize = 4;
+const SKILLS: [&str; 4] = ["Q", "W", "E", "R"];
 
-    let dd_ver = s.dd_ver();
-    let champ_label = if s.champ_name.is_empty() {
-        "Choose Champion"
-    } else {
-        s.champ_name.as_str()
+pub fn view(c: &Ctx) -> El {
+    let s = c.s;
+    let page = col().w_full().pb(48.0).child(c.wash([0.72, 0.0], 0.15)).child(hero(c));
+    let body = match s.shown_report() {
+        _ if s.build_error.is_some() => {
+            let message = s.build_error.as_deref().unwrap_or_default();
+            let retry = button("retry", Some(&icons::REFRESH), "Try again", &c.p, request_builds);
+            empty_state("Couldn't load this build", message, Some(retry), &c.p)
+        }
+        Some(report) => report_body(c, report),
+        None => empty_state("Loading builds", "Fetching live win probability data from Coachless.", None, &c.p),
     };
+    page.child(c.page(body))
+}
 
-    // Visual Champion Picker trigger chip
-    let champ_btn = row()
-        .key("pick-champ-btn")
-        .role("button")
-        .items_center()
-        .gap(8.0)
-        .pl(5.0)
-        .pr(10.0)
-        .py(4.5)
-        .radius(9.0)
-        .fill(p.surface1)
-        .border(1.0, p.gold_border)
-        .hover(p.hover)
-        .press(p.press)
-        .cursor(Cursor::Pointer)
-        .on_press(|st: &mut State| open_picker(st, PickerMode::Champion))
-        .child(champ_portrait(
-            &s.assets,
-            dd_ver,
-            &s.champ_key,
-            champ_label,
-            24.0,
-            6.0,
-            p.gold_border,
-            p,
-        ))
-        .child(text(champ_label).font(ty::LABEL_STRONG).color(p.text))
-        .child(assets::ui_icon_el(
-            &assets::icons::CHEVRON_DOWN,
-            13.0,
-            p.text_muted,
-        ));
-
-    // Visual Matchup ("vs") trigger chip with quick clear button
-    let has_vs = !s.vs_name.trim().is_empty();
-    let mut vs_row = row()
-        .key("pick-vs-btn")
-        .role("button")
-        .items_center()
-        .gap(7.0)
-        .pl(if has_vs { 5.0 } else { 10.0 })
-        .pr(10.0)
-        .py(if has_vs { 4.5 } else { 7.5 })
-        .radius(9.0)
-        .fill(if has_vs { p.coral_soft } else { p.surface1 })
-        .border(1.0, if has_vs { p.coral_border } else { p.border })
-        .hover(p.hover)
-        .press(p.press)
-        .cursor(Cursor::Pointer)
-        .on_press(|st: &mut State| open_picker(st, PickerMode::Matchup));
-
-    if has_vs {
-        vs_row = vs_row
-            .child(champ_portrait(
-                &s.assets,
-                dd_ver,
-                &s.vs_key,
-                &s.vs_name,
-                24.0,
-                6.0,
-                p.coral_border,
-                p,
-            ))
-            .child(
-                text(format!("vs {}", s.vs_name))
-                    .font(ty::LABEL_STRONG)
-                    .color(p.coral),
-            );
-    } else {
-        vs_row = vs_row
-            .child(assets::ui_icon_el(&assets::icons::SHIELD, 14.0, p.text_faint))
-            .child(text("vs Any Enemy").font(ty::LABEL).color(p.text_muted));
-    }
-
-    let mut controls_right = row().items_center().gap(8.0).child(champ_btn).child(vs_row);
-    if has_vs {
-        controls_right = controls_right.child(
-            el().key("clear-vs-btn")
-                .role("button")
-                .size(32.0, 32.0)
-                .radius(8.0)
-                .fill(p.surface1)
-                .border(1.0, p.border)
-                .hover(p.hover)
-                .hover_border(p.coral_border)
-                .center()
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut State| {
-                    st.vs_name.clear();
-                    st.vs_key.clear();
-                    request_builds(st);
-                })
-                .child(assets::ui_icon_el(&assets::icons::CLOSE, 14.0, p.text_muted)),
-        );
-    }
-
-    controls_right = controls_right.child(
-        el().key("refresh-builds-btn")
-            .role("button")
-            .size(32.0, 32.0)
-            .radius(8.0)
-            .fill(p.surface1)
-            .border(1.0, p.border)
-            .hover(p.hover)
-            .hover_border(p.border_strong)
-            .center()
-            .cursor(Cursor::Pointer)
-            .on_press(|st: &mut State| request_builds(st))
-            .child(assets::ui_icon_el(
-                &assets::icons::REFRESH,
-                14.0,
-                if s.loading { p.gold } else { p.text_muted },
-            )),
+fn hero(c: &Ctx) -> El {
+    let (s, p) = (c.s, &c.p);
+    let h = if c.h < 760.0 { 262.0 } else { 312.0 };
+    let title = s
+        .dd
+        .as_ref()
+        .and_then(|d| d.resolve_champion(&s.champ_name).map(|(id, _)| d.champ_title(id)))
+        .unwrap_or_default();
+    let name = pressable(
+        el().key("change-champion").radius(12.0),
+        p,
+        |s: &mut State| open_picker(s, PickerMode::Champion),
+    )
+    .press_scale(0.985)
+    .hover(Color::TRANSPARENT)
+    .label(format!("{}. Change champion", s.champ_name))
+    .child(
+        text(&s.champ_name)
+            .font(if c.compact() { ty::HERO_SMALL } else { ty::HERO })
+            .color(p.text),
     );
+    let controls = row()
+        .gap(10.0)
+        .items_center()
+        .child(c.role_control("role", &Role::ALL_PLAYABLE, s.role, set_role))
+        .child(matchup_control(c));
 
-    let body = if let Some(ref err) = s.error {
-        el().w_full()
-            .padding(16.0)
-            .radius(12.0)
-            .fill(p.coral_soft)
-            .border(1.0, p.coral_border)
-            .child(text(err).font(ty::BODY).color(p.coral).wrap())
-    } else if let Some(ref rep) = s.builds {
-        render_build_report(s, rep, p)
-    } else {
-        card(p)
-            .w_full()
-            .padding(44.0)
-            .center()
-            .child(
-                col()
-                    .items_center()
-                    .gap(10.0)
-                    .child(assets::ui_icon_el(&assets::icons::SPARKLES, 24.0, p.gold))
-                    .child(
-                        text(if s.loading {
-                            "Fetching live Coachless WPA data..."
-                        } else {
-                            "Pick a champion above to inspect Coachless WPA builds."
-                        })
-                        .font(ty::BODY)
-                        .color(p.text_muted),
-                    ),
-            )
-    };
+    let left = col()
+        .gap(14.0)
+        .shrink()
+        .child(
+            col()
+                .items_start()
+                .gap(3.0)
+                .child(name)
+                .child(text(title).font(ty::BODY).color(p.muted)),
+        )
+        .child(controls);
+    let content = row()
+        .w_full()
+        .h_full()
+        .pt(TITLEBAR_H)
+        .pb(22.0)
+        .items_end()
+        .justify_between()
+        .gap(24.0)
+        .child(left.key("identity"))
+        .children(s.shown_report().zip(s.build()).map(|(r, b)| score(c, r, b).key("score")));
+    el().key("hero")
+        .w_full()
+        .h(h)
+        .child(c.splash(&s.champ_key, h + 150.0, 1.0))
+        .child(c.page(content.h_full()).h_full())
+}
 
+fn score(c: &Ctx, report: &BuildReport, b: &RecommendedBuild) -> El {
+    let p = &c.p;
+    let loading = c.s.build_load == Load::Loading;
     col()
+        .items_end()
+        .gap(5.0)
+        .opacity(if loading { 0.45 } else { 1.0 })
+        .child(
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    el().h(26.0)
+                        .px(10.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(p.bg.alpha(0.5))
+                        .backdrop_blur(12.0)
+                        .child(text(format!("{} tier", b.tier)).font(ty::LABEL_STRONG).color(p.text)),
+                )
+                .child(text(format!("{:.1}%", b.winrate)).font(ty::FIGURE).color(p.text)),
+        )
+        .child(
+            text(if b.most_popular {
+                format!("Win rate over {} games, the most played build", games(b.games))
+            } else {
+                format!("Win rate over {} games", games(b.games))
+            })
+                .font(ty::LABEL)
+                .color(p.text.alpha(0.82)),
+        )
+        .child(
+            text(format!("{}, patch {}", report.rank, report.patch))
+                .font(ty::LABEL)
+                .color(p.muted),
+        )
+}
+
+fn matchup_control(c: &Ctx) -> El {
+    let (s, p) = (c.s, &c.p);
+    let set = !s.vs_name.is_empty();
+    let mut chip = row()
+        .key("matchup")
+        .h(36.0)
+        .pl(if set { 5.0 } else { 12.0 })
+        .pr(12.0)
+        .gap(8.0)
+        .items_center()
+        .radius(11.0)
+        .fill(Color::srgba(0xFFFFFF0D));
+    if set {
+        chip = chip
+            .child(c.portrait(&s.vs_key, &s.vs_name, 26.0))
+            .child(text(format!("vs {}", s.vs_name)).font(ty::LABEL_STRONG).color(p.text));
+    } else {
+        chip = chip
+            .child(ui_icon_el(&icons::SWORDS, 14.0, p.muted))
+            .child(text("Add matchup").font(ty::LABEL_STRONG).color(p.muted));
+    }
+    row()
+        .items_center()
+        .gap(4.0)
+        .child(pressable(chip, p, |s: &mut State| open_picker(s, PickerMode::Matchup)))
+        .children(set.then(|| {
+            icon_button("clear-matchup", &icons::CLOSE, "Clear matchup", p, |s: &mut State| {
+                set_matchup(s, "", "");
+            })
+        }))
+}
+
+/// Everything below the hero. Champ select shows the same body under its draft.
+pub fn report_body(c: &Ctx, report: &BuildReport) -> El {
+    let p = &c.p;
+    let mut out = col()
+        .key("report")
         .w_full()
         .gap(16.0)
+        .opacity(if c.s.build_load == Load::Loading { 0.5 } else { 1.0 });
+    if let Some(note) = &report.note {
+        out = out.child(notice(note, None, p).key("note"));
+    }
+    let Some(build) = c.s.build() else {
+        return out.child(no_builds(c, report));
+    };
+    out = out.child(toolbar(c, report).key("toolbar"));
+    if let (Some(vs), Some(matchup)) = (&report.vs, &report.matchup) {
+        let champion = &report.champion;
+        // Coachless has no per-matchup recommended builds, so say which numbers are which.
+        let (message, action) = if *matchup == Pro::Ready(()) {
+            (
+                format!("Skill order and the slot table are against {vs}. The build and runes are {champion}'s overall."),
+                None,
+            )
+        } else {
+            (
+                format!("Matchup data needs Coachless Pro. These are {champion}'s numbers against everyone, not just {vs}."),
+                Some(unlock_button(c, "unlock-matchup")),
+            )
+        };
+        out = out.child(notice(&message, action, p).key("matchup-notice"));
+    }
+    if let Some(pinned) = c.s.comparison() {
+        return out.child(compare::view(c, report, build, pinned).key("compare-panel"));
+    }
+    let left = col()
+        .gap(16.0)
+        .child(path_panel(c, build))
+        .child(spells_panel(c, report))
+        .child(skills_panel(c, &report.skills));
+    out.child(
+        el().key("columns")
+            .w_full()
+            .grid_columns(&[GridTrack::minmax(GridTrack::fixed(0.0), GridTrack::fr(1.0)), GridTrack::fixed(360.0)])
+            .gap(16.0)
+            .items_start()
+            .child(left)
+            .child(runes_panel(c, build)),
+    )
+    .children((!report.slots.is_empty()).then(|| slots_section(c, report).key("slots")))
+}
+
+fn toolbar(c: &Ctx, report: &BuildReport) -> El {
+    let (s, p) = (c.s, &c.p);
+    let current = s.build_index.min(report.builds.len().saturating_sub(1));
+    let builds = row().flex_wrap().gap(6.0).shrink().children(report.builds.iter().enumerate().map(|(i, b)| {
+        let active = i == current;
+        let mut chip = el().key(format!("build-{i}")).h(48.0).px(12.0).radius(14.0).center();
+        if active {
+            chip = chip.child(selection_pill("build", 14.0, p.raised));
+        }
+        pressable(chip, p, move |s: &mut State| select_build(s, i))
+            .checked(active)
+            .label(format!("{}, {} then {}", b.keystone, b.first_item, b.second_item))
+            .child(
+                row()
+                    .items_center()
+                    .gap(7.0)
+                    .opacity(if active { 1.0 } else { 0.72 })
+                    .child(c.rune(&b.keystone_icon, &b.keystone, 30.0))
+                    .child(c.item(b.first_item_id, &b.first_item, 28.0))
+                    .child(c.item(b.second_item_id, &b.second_item, 28.0))
+                    .child(
+                        text(format!("{:.1}%", b.winrate))
+                            .font(ty::NUM)
+                            .color(if active { p.text } else { p.muted }),
+                    ),
+            )
+    }));
+    let importing = s.importing;
+    let actions = row()
+        .gap(8.0)
+        .items_center()
+        .child(button(
+            "compare",
+            Some(if s.comparing { &icons::CLOSE } else { &icons::COLUMNS }),
+            if s.comparing { "Stop comparing" } else { "Compare" },
+            p,
+            toggle_compare,
+        ))
+        .child(
+            primary_button(
+                "import",
+                Some(&icons::DOWNLOAD),
+                if importing { "Importing" } else { "Import to League" },
+                p,
+                import,
+            )
+            .disabled(importing || s.build_load == Load::Loading),
+        );
+    row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(16.0)
+        .child(builds)
+        .child(actions)
+}
+
+fn path_panel(c: &Ctx, b: &RecommendedBuild) -> El {
+    const LEAD: f32 = 52.0;
+    let p = &c.p;
+    let n = b.path.len().max(1);
+    // The rail runs from the centre of the first step to the centre of the last.
+    let inset = 0.5 / n as f32;
+    let rail = el()
+        .pin(Some(0.0), Some(29.0 + (LEAD + 8.0) / 2.0 - 1.0), Some(0.0), None)
+        .h(2.0)
+        .child(
+            el().pin_frac(Some(inset), Some(0.0), Some(inset), None)
+                .h(2.0)
+                .fill(Color::srgba(0xFFFFFF1C)),
+        );
+    let steps = el()
+        .w_full()
+        .equal_columns(n)
+        .child(rail)
+        .children(b.path.iter().map(|slot| step(c, slot, LEAD)));
+    let mut early = row().items_center().gap(8.0);
+    for stat in b.consumables.iter().chain(&b.early).take(9) {
+        early = early.child(c.item_stat(stat, 28.0));
+    }
+    let mut out = panel(p)
+        .gap(18.0)
+        .child(
+            row()
+                .w_full()
+                .items_baseline()
+                .justify_between()
+                .child(heading("Build path", p))
+                .child(text("Win probability added, and games").font(ty::LABEL).color(p.faint)),
+        )
+        .child(steps);
+    if !b.consumables.is_empty() || !b.early.is_empty() {
+        out = out.child(
+            row()
+                .w_full()
+                .pt(16.0)
+                .items_center()
+                .gap(14.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+                .child(text("Along the way").font(ty::LABEL).color(p.muted))
+                .child(early),
+        );
+    }
+    out
+}
+
+fn step(c: &Ctx, slot: &SlotItems, size: f32) -> El {
+    let p = &c.p;
+    let mut items = slot.items.iter();
+    let Some(lead) = items.next() else {
+        return el();
+    };
+    let core = matches!(slot.slot, Slot::First | Slot::Second);
+    // An opaque ring keeps the rail from showing through the gap around the icon.
+    let icon = ringed(c.item(lead.id, &lead.name, size), size, size * 0.24, if core { p.tint } else { p.panel })
+        .fill(p.panel)
+        .help(describe(lead));
+    let alternatives = col().w_full().gap(6.0).pt(10.0).items_center().children(
+        items.take(ALTERNATIVES).map(|stat| {
+            row()
+                .gap(7.0)
+                .items_center()
+                .help(describe(stat))
+                .child(c.item(stat.id, &stat.name, 26.0))
+                .child(
+                    el().w(38.0)
+                        .child(text(wpa(stat.wpa)).font(ty::NUM_SMALL).color(wpa_color(stat.wpa, p))),
+                )
+        }),
+    );
+    col()
+        .items_center()
+        .px(4.0)
+        .child(
+            el().h(19.0)
+                .child(text(slot.slot.label()).font(ty::LABEL).color(p.muted).truncate()),
+        )
+        .child(el().pt(10.0).child(icon))
+        .child(
+            row().w_full().h(38.0).pt(8.0).justify_center().child(
+                text(&lead.name)
+                    .font(ty::SMALL.lh(14.0))
+                    .color(p.text)
+                    .align(Align::Center)
+                    .wrap()
+                    .max_lines(2)
+                    .shrink(),
+            ),
+        )
+        .child(
+            row()
+                .pt(7.0)
+                .gap(6.0)
+                .items_center()
+                .child(text(wpa(lead.wpa)).font(ty::NUM).color(wpa_color(lead.wpa, p)))
+                .child(text(games(lead.games)).font(ty::NUM_SMALL).color(p.faint)),
+        )
+        .child(alternatives)
+}
+
+fn runes_panel(c: &Ctx, b: &RecommendedBuild) -> El {
+    let p = &c.p;
+    let mut out = panel(p).gap(16.0);
+    let Some(dd) = &c.s.dd else { return out };
+    for (tree_id, primary) in [(b.primary_tree, true), (b.secondary_tree, false)] {
+        let Some(tree) = dd.tree(tree_id) else { continue };
+        let mut rows = col().w_full().gap(if primary { 8.0 } else { 6.0 });
+        for (i, runes) in tree.rows.iter().enumerate() {
+            if i == 0 && !primary {
+                continue;
+            }
+            let size = if i == 0 { 38.0 } else { 30.0 };
+            let options = runes.iter().map(|r| {
+                let icon = c.rune(&r.icon, &r.name, size);
+                (r.id, icon, b.rune_stat(r.id).cloned().unwrap_or_else(|| unscored(r.id, &r.name)))
+            });
+            rows = rows.child(choice_row(c, options, &b.runes, size));
+        }
+        out = out
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(c.rune(&tree.icon, &tree.name, 20.0))
+                    .child(heading(&tree.name, p)),
+            )
+            .child(rows);
+    }
+    let mut shards = col()
+        .w_full()
+        .pt(14.0)
+        .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line);
+    for (i, ids) in SHARD_ROWS.iter().enumerate() {
+        let picked = b.shards.get(i).copied();
+        let options = ids.iter().map(|&id| {
+            let name = dd.rune_name(id);
+            let stat = b
+                .shard_stats
+                .get(i)
+                .and_then(|r| r.iter().find(|s| s.id == id).cloned())
+                .unwrap_or_else(|| unscored(id, &name));
+            (id, c.rune(shard_icon(id).unwrap_or_default(), &name, 22.0), stat)
+        });
+        shards = shards.child(choice_row(c, options, picked.as_slice(), 22.0));
+    }
+    out.child(shards)
+}
+
+fn unscored(id: i64, name: &str) -> Stat {
+    Stat { id, name: name.into(), wpa: None, games: 0 }
+}
+
+/// One row of the rune page: every option, the chosen one lit, and its result on the right.
+fn choice_row(
+    c: &Ctx,
+    options: impl Iterator<Item = (i64, El, Stat)>,
+    picked: &[i64],
+    size: f32,
+) -> El {
+    let p = &c.p;
+    // Wide enough for the trees with four keystones, so every row's text lines up.
+    let mut icons = row().gap(if size > 30.0 { 3.0 } else { 6.0 }).items_center().w(186.0).shrink_by(0.0);
+    let mut chosen = None;
+    for (id, icon, stat) in options {
+        let on = picked.contains(&id);
+        let cell = el()
+            .size(size + 6.0, size + 6.0)
+            .radius(size)
+            .center()
+            .help(describe(&stat));
+        icons = icons.child(if on {
+            chosen = Some(stat);
+            cell.fill(p.raised).border(1.5, p.tint).child(icon)
+        } else {
+            cell.child(icon.grayscale(1.0).opacity(0.42))
+        });
+    }
+    row().w_full().gap(10.0).items_center().child(icons).children(chosen.map(|stat| {
+        col()
+            .grow(1.0)
+            .shrink()
+            .gap(1.0)
+            .child(text(&stat.name).font(ty::LABEL).color(p.text).truncate())
+            .children(stat.wpa.map(|_| {
+                text(format!("{} in {}", wpa(stat.wpa), games(stat.games)))
+                    .font(ty::NUM_SMALL)
+                    .color(wpa_color(stat.wpa, p))
+            }))
+    }))
+}
+
+fn spells_panel(c: &Ctx, report: &BuildReport) -> El {
+    let p = &c.p;
+    let duos = report.spell_duos.iter().take(3).map(|d| {
+        row()
+            .gap(10.0)
+            .items_center()
+            .child(row().gap(4.0).children(
+                d.spell_keys.iter().zip(&d.spells).map(|(key, name)| c.spell(key, name, 32.0)),
+            ))
+            .child(
+                col()
+                    .gap(1.0)
+                    .child(text(wpa(d.wpa)).font(ty::NUM).color(wpa_color(d.wpa, p)))
+                    .child(text(games(d.games)).font(ty::NUM_SMALL).color(p.faint)),
+            )
+    });
+    panel(p)
+        .py(16.0)
         .child(
             row()
                 .w_full()
                 .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap(10.0)
-                .child(roles)
-                .child(controls_right),
+                .gap(28.0)
+                .child(heading("Summoner spells", p))
+                .children(duos),
         )
-        .child(body)
 }
 
-/// Renders a complete Coachless BuildReport (shared by both Builds tab and Live Champ Select tab).
-pub fn render_build_report(s: &State, report: &BuildReport, p: &Palette) -> El {
-    let dd_ver = s.dd_ver();
-    let mut stack = col().w_full().gap(14.0);
-
-    // 1. Full-bleed Champion Splash Art Hero Banner
-    stack = stack.child(view_hero_banner(s, report, dd_ver, p));
-
-    // Optional informational note (e.g. Coachless Pro fallback)
-    if let Some(ref note) = report.note {
-        stack = stack.child(
+fn skills_panel(c: &Ctx, skills: &Pro<Vec<u8>>) -> El {
+    let p = &c.p;
+    let message = |body: &str, action: Option<El>| {
+        panel(p).py(14.0).child(
             row()
                 .w_full()
                 .items_center()
-                .gap(10.0)
-                .px(14.0)
-                .py(10.0)
-                .radius(10.0)
-                .fill(p.surface1)
-                .border(1.0, p.gold_border)
-                .child(assets::ui_icon_el(&assets::icons::SPARKLES, 14.0, p.gold))
-                .child(text(note).font(ty::LABEL).color(p.text_muted).wrap()),
-        );
-    }
-
-    // 2. Summoner Spells Strip with Real Spell Icons
-    if !report.spell_duos.is_empty() {
-        let mut spells_wrap = row().flex_wrap().items_center().gap(8.0);
-        for (idx, sd) in report.spell_duos.iter().take(3).enumerate() {
-            let mut icon_pair = row().items_center().gap(4.0);
-            for (si, spell_name) in sd.spells.iter().enumerate() {
-                let spell_key = sd.spell_keys.get(si).map(String::as_str).unwrap_or("");
-                icon_pair = icon_pair.child(spell_icon_tile(
-                    &s.assets,
-                    dd_ver,
-                    spell_key,
-                    spell_name,
-                    26.0,
-                    p,
-                ));
-            }
-            let pair_label = sd.spells.join(" + ");
-            let wpa_val = sd.wpa.unwrap_or(0.0);
-            let wpa_txt = sd
-                .wpa
-                .map(|w| format!("{w:+.2} WPA"))
-                .unwrap_or_else(|| "—".into());
-            let is_top = idx == 0;
-
-            spells_wrap = spells_wrap.child(
-                row()
-                    .items_center()
-                    .gap(9.0)
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(10.0)
-                    .fill(if is_top { p.surface2 } else { p.surface1 })
-                    .border(1.0, if is_top { p.emerald_border } else { p.border })
-                    .child(icon_pair)
-                    .child(
-                        col()
-                            .gap(1.0)
-                            .child(text(pair_label).font(ty::LABEL_STRONG).color(p.text))
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(6.0)
-                                    .child(
-                                        text(wpa_txt)
-                                            .font(ty::MONO_SM)
-                                            .color(wpa_color(wpa_val, p)),
-                                    )
-                                    .child(
-                                        text(format!("· {}", format_games(sd.games)))
-                                            .font(ty::MONO_SM)
-                                            .color(p.text_faint),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-
-        stack = stack.child(
-            card(p)
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(10.0)
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(
-                                    text("SUMMONER SPELLS")
-                                        .font(ty::MICRO)
-                                        .color(p.text_faint),
-                                )
-                                .child(
-                                    text("Highest Win Probability Added")
-                                        .font(ty::LABEL)
-                                        .color(p.text_muted),
-                                ),
-                        )
-                        .child(spells_wrap),
-                ),
-        );
-    }
-
-    // 3. Empty state with 1-click Role Pivots (using backend's `available_roles`)
-    if report.builds.is_empty() {
-        let mut pivot_row = row().flex_wrap().items_center().justify_center().gap(8.0);
-        for rs in &report.available_roles {
-            let target_role = rs.role;
-            pivot_row = pivot_row.child(
-                row()
-                    .key(format!("pivot-{}", rs.role.label()))
-                    .role("button")
-                    .items_center()
-                    .gap(7.0)
-                    .px(12.0)
-                    .py(8.0)
-                    .radius(9.0)
-                    .fill(p.surface2)
-                    .border(1.0, p.gold_border)
-                    .hover(p.hover)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |st: &mut State| {
-                        st.role = target_role;
-                        request_builds(st);
-                    })
-                    .child(assets::role_icon_el(rs.role, 14.0, p.gold))
-                    .child(text(rs.role.label()).font(ty::LABEL_STRONG).color(p.text))
-                    .child(
-                        text(format!("{:.1}% WR", rs.winrate))
-                            .font(ty::MONO_SM)
-                            .color(wr_color(rs.winrate, p)),
-                    )
-                    .child(
-                        text(format!("({})", format_games(rs.games)))
-                            .font(ty::MONO_SM)
-                            .color(p.text_faint),
-                    ),
-            );
-        }
-
-        let mut empty = col()
-            .w_full()
-            .padding(32.0)
-            .center()
-            .gap(10.0)
-            .child(
-                text(format!(
-                    "No single-patch builds for {} {}",
-                    report.champion,
-                    report.role.label()
-                ))
-                .font(ty::CARD_TITLE)
-                .color(p.text),
-            )
-            .child(
-                text(if report.available_roles.is_empty() {
-                    "Try switching Role, Rank Bracket, or clearing the Matchup filter."
-                } else {
-                    "Switch directly to a viable role for this champion:"
-                })
-                .font(ty::LABEL)
-                .color(p.text_muted),
-            );
-        if !report.available_roles.is_empty() {
-            empty = empty.child(pivot_row);
-        }
-        return stack.child(card(p).w_full().child(empty));
-    }
-
-    // 4. Recommended Build Cards
-    for (idx, b) in report.builds.iter().enumerate() {
-        stack = stack.child(view_build_card(s, b, idx == 0, dd_ver, p));
-    }
-
-    stack
-}
-
-fn view_hero_banner(s: &State, report: &BuildReport, dd_ver: &str, p: &Palette) -> El {
-    let top_build = report.builds.first();
-
-    let mut badges = row().flex_wrap().items_center().gap(7.0).child(
+                .gap(20.0)
+                .child(heading("Skill order", p))
+                .child(text(body).font(ty::LABEL).color(p.muted).wrap().grow(1.0).shrink())
+                .children(action),
+        )
+    };
+    let order = match skills {
+        Pro::Ready(order) => order,
+        Pro::Locked => return message("Included with Coachless Pro.", Some(unlock_button(c, "unlock-skills"))),
+        Pro::Failed(why) => return message(why, None),
+    };
+    let grid = col().w_full().gap(4.0).children((0..4_u8).map(|skill| {
+        let on_color = if skill == 3 { p.tint } else { p.text };
         row()
+            .w_full()
+            .gap(4.0)
             .items_center()
-            .gap(5.0)
-            .px(9.0)
-            .py(4.0)
-            .radius(7.0)
-            .fill(p.sky_soft)
-            .border(1.0, p.sky_border)
-            .child(assets::role_icon_el(report.role, 13.0, p.sky))
-            .child(text(report.role.label()).font(ty::LABEL_STRONG).color(p.sky)),
-    );
-
-    if let Some(ref enemy) = report.vs {
-        let vs_key = report
-            .vs_key
-            .as_deref()
-            .unwrap_or_else(|| s.vs_key.as_str());
-        badges = badges.child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .pl(4.0)
-                .pr(9.0)
-                .py(3.0)
-                .radius(7.0)
-                .fill(p.coral_soft)
-                .border(1.0, p.coral_border)
-                .child(champ_portrait(
-                    &s.assets,
-                    dd_ver,
-                    vs_key,
-                    enemy,
-                    18.0,
-                    5.0,
-                    p.coral_border,
-                    p,
-                ))
-                .child(
-                    text(format!("vs {enemy}"))
-                        .font(ty::LABEL_STRONG)
-                        .color(p.coral),
-                ),
-        );
-    }
-
-    let mut stat_panel = col()
-        .px(16.0)
-        .py(12.0)
-        .gap(5.0)
-        .radius(12.0)
-        .fill(p.surface_glass)
-        .backdrop_blur(12.0)
-        .border(1.0, p.border_strong)
-        .items_end();
-
-    if let Some(tb) = top_build {
-        stat_panel = stat_panel
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(tier_badge(&tb.tier, p))
-                    .child(
-                        text(format!("{:.2}%", tb.winrate))
-                            .font(ty::METRIC_LG)
-                            .color(wr_color(tb.winrate, p)),
-                    ),
-            )
-            .child(
-                text(format!("{} games analyzed", format_games(tb.games)))
-                    .font(ty::MONO_SM)
-                    .color(p.text_muted),
-            );
-    } else {
-        stat_panel = stat_panel.child(micro_pill(
-            "COACHLESS WPA",
-            p.emerald,
-            p.emerald_soft,
-            p.emerald_border,
-        ));
-    }
-    stat_panel = stat_panel.child(
-        text(format!("Patch {}  •  {}", report.patch, report.rank))
-            .font(ty::LABEL)
-            .color(p.text_faint),
-    );
-
-    el().key(format!("hero-{}", report.champion_key))
-        .w_full()
-        .min_h(168.0)
-        .radius(16.0)
-        .continuous_corners()
-        .clip_rounded(16.0)
-        .fill(p.surface1)
-        .border_gradient(1.0, p.gold_border, p.border_bottom)
-        .shadow(12.0, 32.0, p.shadow_deep)
-        // Layer 1: Full-bleed Champion Splash Art + directional dark scrim
-        .child(splash_backdrop(&s.assets, &report.champion_key, 16.0, p))
-        // Layer 2: Crisp Foreground Content
+            .child(el().w(20.0).child(text(SKILLS[usize::from(skill)]).font(ty::LABEL_STRONG).color(p.muted)))
+            .children(order.iter().enumerate().map(|(level, &taken)| {
+                let on = taken == skill;
+                let cell = el()
+                    .grow(1.0)
+                    .h(22.0)
+                    .radius(6.0)
+                    .center()
+                    .fill(if on { on_color } else { Color::srgba(0xFFFFFF08) });
+                if on {
+                    cell.child(text((level + 1).to_string()).font(ty::NUM_SMALL).color(p.ink))
+                } else {
+                    cell
+                }
+            }))
+    }));
+    panel(p)
+        .gap(14.0)
         .child(
             row()
                 .w_full()
-                .h_full()
                 .items_center()
                 .justify_between()
-                .gap(16.0)
-                .px(22.0)
-                .py(20.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(16.0)
-                        .grow(1.0)
-                        .shrink()
-                        .child(
-                            el().key("hero-portrait-btn")
-                                .role("button")
-                                .cursor(Cursor::Pointer)
-                                .hover_scale(1.03)
-                                .on_press(|st: &mut State| open_picker(st, PickerMode::Champion))
-                                .child(champ_portrait(
-                                    &s.assets,
-                                    dd_ver,
-                                    &report.champion_key,
-                                    &report.champion,
-                                    74.0,
-                                    14.0,
-                                    p.gold,
-                                    p,
-                                )),
-                        )
-                        .child(
-                            col()
-                                .gap(5.0)
-                                .shrink()
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(10.0)
-                                        .child(
-                                            text(&report.champion)
-                                                .font(ty::HERO)
-                                                .color(p.text)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    text(if report.champion_title.is_empty() {
-                                        "Click portrait to switch champion"
-                                    } else {
-                                        report.champion_title.as_str()
-                                    })
-                                    .font(ty::LABEL.italic())
-                                    .color(p.gold_bright)
-                                    .truncate(),
-                                )
-                                .child(el().pt(3.0).child(badges)),
-                        ),
-                )
-                .child(stat_panel),
+                .child(heading("Skill order", p))
+                .child(text(max_order(order)).font(ty::LABEL).color(p.muted)),
         )
+        .child(grid)
 }
 
-fn view_build_card(
-    s: &State,
-    b: &RecommendedBuild,
-    is_primary: bool,
-    dd_ver: &str,
-    p: &Palette,
-) -> El {
-    // Header: Glowing Keystone + Name + Tier + Win Rate
-    let mut title_badges = row()
-        .items_center()
-        .gap(8.0)
-        .child(text(&b.keystone).font(ty::CARD_TITLE).color(p.text))
-        .child(tier_badge(&b.tier, p));
-    if b.most_popular {
-        title_badges = title_badges.child(micro_pill(
-            "MOST POPULAR",
-            p.gold,
-            p.gold_soft,
-            p.gold_border,
-        ));
-    }
-
-    let trees_line = row()
-        .items_center()
-        .gap(6.0)
-        .child(rune_icon_circle(
-            &s.assets,
-            &b.primary_tree_icon,
-            &b.primary_tree,
-            18.0,
-            false,
-            p,
-        ))
-        .child(text(&b.primary_tree).font(ty::LABEL).color(p.text_muted))
-        .child(text("+").font(ty::LABEL).color(p.text_faint))
-        .child(rune_icon_circle(
-            &s.assets,
-            &b.secondary_tree_icon,
-            &b.secondary_tree,
-            18.0,
-            false,
-            p,
-        ))
-        .child(text(&b.secondary_tree).font(ty::LABEL).color(p.text_muted));
-
-    let card_header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(12.0)
-        .pb(14.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(
-            row()
-                .items_center()
-                .gap(12.0)
-                .child(rune_icon_circle(
-                    &s.assets,
-                    &b.keystone_icon,
-                    &b.keystone,
-                    48.0,
-                    true,
-                    p,
-                ))
-                .child(col().gap(4.0).child(title_badges).child(trees_line)),
-        )
-        .child(
-            col()
-                .items_end()
-                .gap(2.0)
-                .child(
-                    text(format!("{:.2}% WR", b.winrate))
-                        .font(ty::METRIC_LG)
-                        .color(wr_color(b.winrate, p)),
-                )
-                .child(
-                    text(format!("{} games", format_games(b.games)))
-                        .font(ty::MONO_SM)
-                        .color(p.text_muted),
-                ),
-        );
-
-    // Left Column: Starting Items -> 1st Core -> 2nd Core with real Item Icons
-    let mut starters_row = row().flex_wrap().items_center().gap(8.0);
-    if b.starters.is_empty() {
-        starters_row = starters_row.child(text("Standard starter").font(ty::LABEL).color(p.text_faint));
-    } else {
-        for (i, name) in b.starters.iter().enumerate() {
-            let id = b.starter_ids.get(i).copied().unwrap_or(0);
-            starters_row = starters_row.child(
-                row()
-                    .items_center()
-                    .gap(7.0)
-                    .pr(9.0)
-                    .pl(4.0)
-                    .py(4.0)
-                    .radius(8.0)
-                    .fill(p.surface2)
-                    .border(1.0, p.border)
-                    .child(item_icon_tile(&s.assets, dd_ver, id, name, 28.0, p.border_strong, p))
-                    .child(text(name).font(ty::LABEL).color(p.text)),
-            );
+/// `"Max W, then Q, then E"`, by which basic ability reaches rank five first.
+fn max_order(order: &[u8]) -> String {
+    let mut ranks = [0; 3];
+    let mut done = Vec::new();
+    for &skill in order {
+        if let Some(r) = ranks.get_mut(usize::from(skill)) {
+            *r += 1;
+            if *r == 5 {
+                done.push(skill);
+            }
         }
     }
+    // Games often end before the last ability is maxed.
+    let mut rest: Vec<u8> = (0..3).filter(|s| !done.contains(s)).collect();
+    rest.sort_by_key(|&s| std::cmp::Reverse(ranks[usize::from(s)]));
+    done.extend(rest);
+    let names: Vec<&str> = done.iter().map(|&s| SKILLS[usize::from(s)]).collect();
+    format!("Max {}", names.join(", then "))
+}
 
-    let core_path = row()
-        .w_full()
-        .items_center()
-        .gap(10.0)
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .items_center()
-                .gap(10.0)
-                .px(10.0)
-                .py(9.0)
-                .radius(10.0)
-                .fill(p.surface2)
-                .border(1.0, p.gold_border)
-                .child(item_icon_tile(
-                    &s.assets,
-                    dd_ver,
-                    b.first_item_id,
-                    &b.first_item,
-                    42.0,
-                    p.gold_border,
-                    p,
-                ))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .shrink()
-                        .child(text("1ST CORE").font(ty::MICRO).color(p.gold))
-                        .child(
-                            text(&b.first_item)
-                                .font(ty::BODY_STRONG)
-                                .color(p.text)
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(assets::ui_icon_el(
-            &assets::icons::CHEVRON_RIGHT,
-            16.0,
-            p.text_faint,
-        ))
-        .child(
-            row()
-                .grow(1.0)
-                .shrink()
-                .items_center()
-                .gap(10.0)
-                .px(10.0)
-                .py(9.0)
-                .radius(10.0)
-                .fill(p.surface2)
-                .border(1.0, p.border_strong)
-                .child(item_icon_tile(
-                    &s.assets,
-                    dd_ver,
-                    b.second_item_id,
-                    &b.second_item,
-                    42.0,
-                    p.border_strong,
-                    p,
-                ))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .shrink()
-                        .child(text("2ND CORE").font(ty::MICRO).color(p.text_faint))
-                        .child(
-                            text(&b.second_item)
-                                .font(ty::BODY_STRONG)
-                                .color(p.text)
-                                .truncate(),
-                        ),
-                ),
-        );
-
-    let items_col = col()
-        .grow(1.0)
-        .shrink()
-        .gap(10.0)
-        .child(text("ITEM PROGRESSION").font(ty::MICRO).color(p.text_faint))
-        .child(core_path)
-        .child(
-            col()
-                .gap(6.0)
-                .child(text("STARTING ITEMS").font(ty::MICRO).color(p.text_faint))
-                .child(starters_row),
-        );
-
-    // Right Column: Selected Runes (with real icons) + Stat Shards (with real StatMod icons)
-    let mut rune_chips = row().flex_wrap().gap(6.0);
-    if !b.selected_rune_icons.is_empty() {
-        for (i, (rname, rpath)) in b.selected_rune_icons.iter().enumerate() {
-            let is_ks = i == 0;
-            rune_chips = rune_chips.child(
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .pl(4.0)
-                    .pr(9.0)
-                    .py(4.0)
-                    .radius(8.0)
-                    .fill(if is_ks { p.gold_soft } else { p.surface2 })
-                    .border(1.0, if is_ks { p.gold_border } else { p.border })
-                    .child(rune_icon_circle(&s.assets, rpath, rname, 22.0, false, p))
-                    .child(
-                        text(rname)
-                            .font(if is_ks { ty::LABEL_STRONG } else { ty::LABEL })
-                            .color(if is_ks { p.gold_bright } else { p.text }),
-                    ),
-            );
-        }
-    } else {
-        for rname in &b.selected_runes {
-            rune_chips = rune_chips.child(pill(rname, p.text, p.surface2, p.border));
-        }
-    }
-
-    let mut shards_row = row().flex_wrap().items_center().gap(7.0);
-    for sh in &b.selected_shards {
-        shards_row = shards_row.child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .pl(4.0)
-                .pr(9.0)
-                .py(3.5)
-                .radius(20.0)
-                .fill(p.surface2)
-                .border(1.0, p.border)
-                .child(shard_icon_circle(&s.assets, sh, 20.0, p))
-                .child(text(sh).font(ty::LABEL).color(p.text_muted)),
-        );
-    }
-
-    let runes_col = col()
-        .grow(1.0)
-        .shrink()
-        .gap(10.0)
-        .child(text("RUNE PAGE").font(ty::MICRO).color(p.text_faint))
-        .child(rune_chips)
-        .child(
-            col()
-                .gap(6.0)
-                .child(text("STAT SHARDS").font(ty::MICRO).color(p.text_faint))
-                .child(shards_row),
-        );
-
-    // Bottom Section: Highest WPA Runes with icons and clean proportional bars
-    let mut wpa_rows = col().w_full().gap(6.0);
-    let max_wpa = b
-        .top_wpa_runes
-        .iter()
-        .map(|r| r.wpa.abs())
-        .fold(1.0_f64, f64::max);
-
-    for rs in b.top_wpa_runes.iter().take(4) {
-        let frac = ((rs.wpa.abs() / max_wpa) as f32).clamp(0.08, 1.0);
-        let bar_w = 132.0 * frac;
-        let col_bar = wpa_color(rs.wpa, p);
-        wpa_rows = wpa_rows.child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(10.0)
-                .px(10.0)
-                .py(6.5)
-                .radius(8.0)
-                .fill(p.surface2)
-                .border(1.0, p.border)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .shrink()
-                        .child(rune_icon_circle(&s.assets, &rs.icon, &rs.name, 22.0, false, p))
-                        .child(text(&rs.name).font(ty::LABEL_STRONG).color(p.text).truncate()),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(10.0)
-                        .child(
-                            el().w(132.0)
-                                .h(5.0)
-                                .radius(3.0)
-                                .fill(p.surface3)
-                                .child(el().w(bar_w).h(5.0).radius(3.0).fill(col_bar)),
-                        )
-                        .child(
-                            row().w(80.0).justify_end().child(
-                                text(format!("{:+.2} WPA", rs.wpa))
-                                    .font(ty::MONO_SM)
-                                    .color(col_bar),
-                            ),
-                        )
-                        .child(
-                            row().w(58.0).justify_end().child(
-                                text(format_games(rs.games))
-                                    .font(ty::MONO_SM)
-                                    .color(p.text_faint),
-                            ),
-                        ),
-                ),
-        );
-    }
-
-    let mut outer = card(p)
-        .w_full()
-        .px(18.0)
-        .py(16.0);
-    if is_primary {
-        outer = outer.border_gradient(1.0, p.border_strong, p.border_bottom);
-    }
-
-    outer.child(
+fn slots_section(c: &Ctx, report: &BuildReport) -> El {
+    let p = &c.p;
+    let context = match (&report.vs, &report.matchup) {
+        (Some(vs), Some(Pro::Ready(()))) => format!("{} against {vs}", report.champion),
+        _ => format!("Across every {} build", report.champion),
+    };
+    let tables = report.slots.iter().filter(|s| s.slot != Slot::Starter).map(|slot| {
         col()
-            .w_full()
-            .gap(14.0)
-            .child(card_header)
+            .gap(4.0)
             .child(
-                el().w_full()
-                    .auto_fit_columns(360.0)
-                    .gap(18.0)
-                    .child(items_col)
-                    .child(runes_col),
+                el().pb(6.0)
+                    .child(text(slot.slot.label()).font(ty::LABEL_STRONG).color(p.muted)),
             )
-            .child(
-                col()
+            .children(slot.items.iter().take(7).map(|stat| {
+                row()
                     .w_full()
-                    .gap(7.0)
-                    .pt(12.0)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                    .h(34.0)
+                    .gap(9.0)
+                    .items_center()
+                    .child(c.item(stat.id, &stat.name, 26.0))
+                    .child(
+                        text(&stat.name)
+                            .font(ty::LABEL)
+                            .color(p.text)
+                            .truncate()
+                            .help_when_truncated(&stat.name)
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(text(wpa(stat.wpa)).font(ty::NUM_SMALL).color(wpa_color(stat.wpa, p)))
                     .child(
                         row()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("HIGHEST WPA RUNES")
-                                    .font(ty::MICRO)
-                                    .color(p.text_faint),
-                            )
-                            .child(
-                                text("Win Probability Added vs Baseline")
-                                    .font(ty::LABEL)
-                                    .color(p.text_faint),
-                            ),
+                            .w(36.0)
+                            .justify_end()
+                            .child(text(games(stat.games)).font(ty::NUM_SMALL).color(p.faint)),
                     )
-                    .child(wpa_rows),
-            ),
-    )
+            }))
+    });
+    panel(p)
+        .gap(18.0)
+        .child(
+            row()
+                .w_full()
+                .items_baseline()
+                .justify_between()
+                .child(heading("Every slot by WPA", p))
+                .child(text(context).font(ty::LABEL).color(p.muted)),
+        )
+        .child(
+            el().w_full()
+                .equal_columns(if c.compact() { 3 } else { 5 })
+                .gaps(26.0, 28.0)
+                .items_start()
+                .children(tables),
+        )
+}
+
+fn no_builds(c: &Ctx, report: &BuildReport) -> El {
+    let p = &c.p;
+    let title = format!("Not enough {} {} games", report.champion, report.role.label().to_lowercase());
+    if report.available_roles.is_empty() {
+        return empty_state(&title, "Try an older patch, or widen the rank to All Ranks.", None, p);
+    }
+    let roles = row().gap(8.0).children(report.available_roles.iter().map(|r| {
+        let role = r.role;
+        pressable(
+            row().key(format!("pivot-{}", role.label())).h(40.0).px(14.0).gap(9.0).items_center().radius(12.0).fill(p.raised),
+            p,
+            move |s: &mut State| set_role(s, role),
+        )
+        .child(role_icon_el(role, 15.0, p.text))
+        .child(text(role.label()).font(ty::LABEL_STRONG).color(p.text))
+        .child(text(format!("{:.1}% in {}", r.winrate, games(r.games))).font(ty::NUM_SMALL).color(p.muted))
+    }));
+    empty_state(&title, "People do play these roles:", Some(roles), p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_order;
+
+    #[test]
+    fn max_order_ranks_abilities_by_when_they_finish() {
+        // W maxed at 9, Q at 13, E unfinished when the game ends.
+        let order = [1, 0, 2, 1, 1, 3, 1, 0, 1, 0, 3, 0, 0, 2, 2];
+        assert_eq!(max_order(&order), "Max W, then Q, then E");
+        assert_eq!(max_order(&[0, 2, 2]), "Max E, then Q, then W");
+    }
 }

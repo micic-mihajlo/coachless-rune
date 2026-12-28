@@ -1,18 +1,25 @@
 # Coachless Rune
 
-A native, GPU-rendered League of Legends companion desktop app written in **Rust** with **[Rune](https://github.com/anomalyco/rune)** (`wgpu` + Taffy + `rune-kit` — zero Electron, zero WebView, zero Chromium overhead).
+A native, GPU-rendered League of Legends companion desktop app written in **Rust** with **[Rune](https://github.com/anomalyco/rune)**: no Electron, no WebView.
 
-Powered directly by live [Coachless.gg](https://coachless.gg) Win Probability Added (WPA) data, Riot Data Dragon & CommunityDragon assets, and read-only local League Client (`LCU`) Champ Select sync.
+Live [Coachless.gg](https://coachless.gg) Win Probability Added (WPA) data, Riot artwork, and a direct line to your League client.
 
 ## Features
 
-- **Native GPU Rendering (`wgpu` + Taffy)** — Instant startup, `#![forbid(unsafe_code)]`, crisp vector text and inline SVG icons, zero UI-thread file/network I/O, zero idle redraws, and built-in headless PNG verification (`--snap`).
-- **Real Riot Assets & Disk Cache (`src/assets.rs`)** — Automatically downloads, decodes off-thread, and caches Riot Data Dragon & CommunityDragon imagery under `%LOCALAPPDATA%\coachless-rune\cache` (centered champion splash art, square portraits, item icons, keystones, sub-runes, rune trees, stat shards, and summoner spells) alongside crisp GPU-rasterized inline SVG lane & UI icons.
-- **Builds & Matchups (`src/ui/builds.rs`)** — Full-bleed champion splash art hero banner with directional scrim, summoner spell duos with WPA, starting items → 1st/2nd core item icons, glowing circular keystone + full primary/secondary rune icons & stat shards, proportional WPA rune bars, optional `vs` enemy matchup filtering, automatic All-Ranks fallback, and 1-click viable role pivots when single-patch builds are empty.
-- **Visual Champion & Matchup Picker (`src/ui/picker.rs`)** — Press `/` or `Ctrl+K` (or click the active champion / matchup selector) to open a searchable modal grid of all champions with real portraits, titles, LoL shorthand aliases (`kog`, `j4`, `asol`, `k6`, `tf`, `ww`, etc.), and class tag filters (`Marksman`, `Mage`, `Fighter`, `Tank`, `Assassin`, `Support`).
-- **Off-Meta Roulette (`src/ui/roulette.rs`)** — Discovers high-winrate, low-pickrate picks (`≥51% WR`, `≤2.5% PR`), enriches the top 10 picks in parallel with real keystones + 1st/2nd core items + build winrate, and features an animated **Spin Roulette** spotlight with splash-art cards and 1-click **Play This Build**.
-- **Champion Tier List (`src/ui/tierlist.rs`)** — Dense, scannable table with real champion portraits, lane SVG icons, semantic `S+`/`S`/`A`/`B` tier badges, inline winrate bars, live instant search, and an **Off-Meta Only** filter; click any row to open its full build.
-- **Auto-Polling Live Champ Select (`src/ui/lcu_view.rs`, `src/lcu.rs`)** — Read-only local Riot `lockfile` sync that auto-polls every 3s while active, renders a 5v5 Blue vs Red portrait arena highlighting your slot in gold, auto-loads your champion + lane opponent build, and lets you click any enemy portrait to immediately pivot `vs <Enemy>`.
+- **Builds**: the recommended path from starter to fourth item, the rune page as the client lays it out, summoner spells, and every well-sampled item per slot ranked by WPA. The interface takes its accent colour from the champion's splash art.
+- **Import to League**: one click writes the rune page to your client, and your summoner spells during champ select. It only ever replaces its own page (named `Coachless: …`) and leaves Flash on the key you use.
+- **Compare**: two builds side by side, for one champion or across champions, roles and patches.
+- **Tier list**: every champion and role with enough games, sortable by win rate, pick rate, ban rate or games.
+- **Roulette**: spin through picks that win but almost nobody plays.
+- **Champ select**: follows your draft, lane opponent and build while its tab is open. Choose an enemy to set the matchup.
+- **Patches**: any recent patch, or the last two or three combined (Pro).
+- **Tray**: closing the window keeps the app in the system tray. Quit from the tray menu.
+
+| Shortcut | Action |
+| --- | --- |
+| `/` or `Ctrl+K` | Find a champion (arrows and `Enter` to choose) |
+| `Ctrl+1` to `Ctrl+4` | Builds, Tier list, Roulette, Champ select |
+| `Esc` | Close a dialog or menu |
 
 ## Quick Start
 
@@ -28,9 +35,17 @@ Run tests:
 cargo test
 ```
 
-### Optional Coachless Pro Auth
+### Build the installer
 
-Multi-patch queries (`patch_additions > 0`) support optional Coachless Pro credentials via environment variables or a local `.env` file (gracefully falling back to the current patch on HTTP 401/403):
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+```
+
+Writes a per-user installer and a portable zip to `target/bundle`. They are unsigned unless you pass `-Sign`.
+
+### Coachless Pro
+
+Matchup stats, skill orders and combined patches need your own Coachless Pro session. Add it with the key button in the titlebar, where it stays in memory until you close the app, or set it once in the environment or a local `.env` file:
 
 ```env
 COACHLESS_COOKIE=...
@@ -39,14 +54,10 @@ COACHLESS_AUTH_HEADER=...
 
 ### Headless PNG Verification (`--scene`)
 
-All 5 visual scenes pre-fetch real cached Riot assets via `AssetStore::prefetch_demo_blocking` and wait for decode readiness via `--settle`:
+Scenes are built from recorded API responses in `src/fixtures`. `--settle` waits for every image. `cargo run -- --list-scenes` prints all of them.
 
 ```powershell
-cargo run -- --snap demo.png     --scene demo     --settle --size 1280x820 --scale 2
-cargo run -- --snap roulette.png --scene roulette --settle --size 1280x820 --scale 2
-cargo run -- --snap tierlist.png --scene tierlist --settle --size 1280x820 --scale 2
-cargo run -- --snap lcu.png      --scene lcu      --settle --size 1280x820 --scale 2
-cargo run -- --snap picker.png   --scene picker   --settle --size 1280x820 --scale 2
+cargo run -- --snap demo.png --scene demo --settle --size 1280x820 --scale 2
 ```
 
 Live end-to-end network snapshot (no `--scene`):
@@ -57,11 +68,16 @@ cargo run -- --snap live.png --realtime --at 6 --size 1280x820 --scale 2
 
 ## Architecture
 
-- `src/main.rs` — App entrypoint, Rune `AppSpec` lifecycle, keyboard shortcuts, and headless `--scene` presets
-- `src/assets.rs` — Non-blocking disk + memory `AssetStore`, Riot CDN URL helpers, and inline SVG role/UI icons
-- `src/coachless.rs` — Coachless.gg + Riot Data Dragon API client, champion alias resolver, parallel Off-Meta enrichment, and optional Pro auth
-- `src/lcu.rs` — Read-only League Client (`lockfile`) session parser & draft state
-- `src/ui/` — Modular GPU UI (`theme.rs`, `mod.rs`, `builds.rs`, `roulette.rs`, `tierlist.rs`, `lcu_view.rs`, `picker.rs`)
+- `src/main.rs`: entry point and keyboard shortcuts
+- `src/shell.rs`: tray, single instance, installer hooks
+- `src/coachless.rs`: domain types and champion lookup
+- `src/api.rs`: Coachless.gg and Data Dragon client
+- `src/lcu.rs`: League client (draft state, rune and spell import)
+- `src/assets.rs`: Riot image cache, champion tint, vector icons
+- `src/scenes.rs`, `src/fixtures/`: recorded data for snapshots and tests
+- `src/ui/mod.rs`: state, actions, background workers
+- `src/ui/theme.rs`, `parts.rs`, `chrome.rs`: design system, artwork, titlebar and menus
+- `src/ui/builds.rs`, `compare.rs`, `tierlist.rs`, `roulette.rs`, `lcu_view.rs`, `picker.rs`, `settings.rs`: screens
 
 ## License
 

@@ -1,241 +1,168 @@
-//! Visual Champion & Matchup Picker modal overlay: searchable grid of real Riot champion
-//! portraits with class/tag filters so players never have to guess champion spelling.
+//! Champion search. Typing filters, arrows move, Return opens: the whole thing works without a
+//! mouse, so it appears instantly instead of animating.
 
 use rune::tok::motion;
-use rune::{Color, Cursor, El, ScrollSpec, col, el, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, Transition, Tx, col, el, row, text, text_input};
 
-use crate::assets;
-use crate::ui::theme::{Palette, micro_pill, ty};
-use crate::ui::{
-    PickerMode, State, champ_portrait, request_builds, set_matchup_vs,
-};
+use super::parts::Ctx;
+use super::theme::{Palette, pressable, segment, segments, ty};
+use super::{PickerMode, State, choose_champion};
+use crate::assets::{icons, ui_icon_el};
+use crate::coachless::ChampMeta;
 
-const TAG_FILTERS: &[(&str, Option<&str>)] = &[
-    ("All", None),
-    ("Fighter", Some("Fighter")),
-    ("Mage", Some("Mage")),
-    ("Assassin", Some("Assassin")),
-    ("Marksman", Some("Marksman")),
-    ("Tank", Some("Tank")),
-    ("Support", Some("Support")),
-];
+const COLUMNS: usize = 8;
+const CLASSES: [&str; 6] = ["Fighter", "Mage", "Assassin", "Marksman", "Tank", "Support"];
 
-/// Renders the centered modal Visual Champion Picker overlay over a dimmed blurred scrim.
-pub fn view_picker_overlay(s: &State, mode: PickerMode, p: &Palette) -> El {
-    let dd_ver = s.dd_ver();
-    let title = match mode {
-        PickerMode::Champion => "Choose Champion",
-        PickerMode::Matchup => "Select Lane Opponent (vs)",
-    };
-
-    let matches = s
-        .dd
+fn matches(s: &State) -> Vec<&ChampMeta> {
+    s.dd
         .as_ref()
-        .map(|dd| dd.search_champions(&s.picker_search.text, s.picker_tag))
-        .unwrap_or_default();
+        .map(|d| d.search_champions(&s.picker_search.text, s.picker_tag))
+        .unwrap_or_default()
+}
 
-    // Tag filter pills
-    let mut tags_row = row().flex_wrap().items_center().gap(6.0);
-    for &(label, tag_opt) in TAG_FILTERS {
-        let active = s.picker_tag == tag_opt;
-        tags_row = tags_row.child(
-            el().key(format!("ptag-{label}"))
-                .role("button")
-                .px(10.0)
-                .py(5.0)
-                .radius(7.0)
-                .fill(if active { p.gold_soft } else { p.surface2 })
-                .border(1.0, if active { p.gold_border } else { p.border })
-                .hover(if active { Color::TRANSPARENT } else { p.hover })
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| st.picker_tag = tag_opt)
-                .child(
-                    text(label)
-                        .font(if active { ty::LABEL_STRONG } else { ty::LABEL })
-                        .color(if active { p.gold_bright } else { p.text_muted }),
-                ),
-        );
-    }
-
-    // Search field
-    let search_bar = row()
-        .w_full()
-        .items_center()
-        .gap(9.0)
-        .px(12.0)
-        .h(38.0)
-        .radius(10.0)
-        .fill(p.surface2)
-        .border(1.0, p.gold_border)
-        .child(assets::ui_icon_el(&assets::icons::SEARCH, 15.0, p.gold))
-        .child(
-            text_input(&s.picker_search, ty::BODY)
-                .key("picker-search-input")
-                .label("Search champions")
-                .placeholder("Search champion (e.g. Kog, Vel, Kha, J4, Lee)...", p.text_faint)
-                .color(p.text)
-                .autofocus()
-                .grow(1.0)
-                .shrink()
-                .on_edit(|st: &mut State| &mut st.picker_search),
-        )
-        .child(micro_pill(
-            format!("{} FOUND", matches.len()),
-            p.text_muted,
-            p.surface1,
-            p.border,
-        ));
-
-    // Responsive portrait grid
-    let mut grid = el()
-        .w_full()
-        .auto_fill_columns(102.0)
-        .gap(10.0);
-
-    let active_key = match mode {
-        PickerMode::Champion => s.champ_key.as_str(),
-        PickerMode::Matchup => s.vs_key.as_str(),
-    };
-
-    for cm in matches.iter().take(180) {
-        let is_selected = !active_key.is_empty() && active_key.eq_ignore_ascii_case(&cm.key);
-        let cname = cm.name.clone();
-        let ckey = cm.key.clone();
-
-        grid = grid.child(
-            col()
-                .key(format!("pick-tile-{}", cm.key))
-                .role("button")
-                .w_full()
-                .items_center()
-                .gap(7.0)
-                .px(8.0)
-                .py(10.0)
-                .radius(11.0)
-                .fill(if is_selected { p.gold_soft } else { p.surface2 })
-                .border(
-                    1.0,
-                    if is_selected { p.gold } else { p.border },
-                )
-                .hover(if is_selected { Color::TRANSPARENT } else { p.hover })
-                .hover_border(p.gold_border)
-                .hover_scale(1.03)
-                .press(p.press)
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut State| match mode {
-                    PickerMode::Champion => {
-                        st.champ_name = cname.clone();
-                        st.champ_key = ckey.clone();
-                        st.picker_open = None;
-                        request_builds(st);
-                    }
-                    PickerMode::Matchup => {
-                        set_matchup_vs(st, cname.clone(), ckey.clone());
-                    }
-                })
-                .child(champ_portrait(
-                    &s.assets,
-                    dd_ver,
-                    &cm.key,
-                    &cm.name,
-                    54.0,
-                    11.0,
-                    if is_selected { p.gold } else { p.border_strong },
-                    p,
-                ))
-                .child(
-                    text(&cm.name)
-                        .font(if is_selected {
-                            ty::LABEL_STRONG
-                        } else {
-                            ty::LABEL
-                        })
-                        .color(if is_selected { p.gold_bright } else { p.text })
-                        .truncate(),
-                ),
-        );
-    }
-
-    // Header actions
-    let mut header_right = row().items_center().gap(8.0);
-    if mode == PickerMode::Matchup && !s.vs_name.is_empty() {
-        header_right = header_right.child(
-            Button::new("Clear Matchup")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .on_press(|st: &mut State| {
-                    st.vs_name.clear();
-                    st.vs_key.clear();
-                    st.picker_open = None;
-                    request_builds(st);
-                })
-                .build(&s.kit),
-        );
-    }
-    header_right = header_right.child(
-        el().key("picker-close-btn")
-            .role("button")
-            .size(30.0, 30.0)
-            .radius(8.0)
-            .fill(p.surface2)
-            .border(1.0, p.border)
-            .hover(p.hover)
-            .center()
-            .cursor(Cursor::Pointer)
-            .on_press(|st: &mut State| st.picker_open = None)
-            .child(assets::ui_icon_el(&assets::icons::CLOSE, 15.0, p.text_muted)),
-    );
-
-    let panel = col()
-        .key("champion-picker-modal")
+/// Dialog surface shared by the picker and the session settings.
+pub fn dialog(key: &str, w: f32, p: &Palette, close: fn(&mut State), content: El) -> El {
+    let surface = content
+        .key(key)
         .role("dialog")
         .w_full()
-        .max_w(780.0)
-        .h_full()
-        .max_h(580.0)
-        .padding(20.0)
-        .gap(14.0)
-        .radius(16.0)
+        .max_w(w)
+        .radius(22.0)
         .continuous_corners()
-        .fill(p.surface1)
-        .border_gradient(1.0, p.gold_border, p.border_bottom)
-        .shadow(20.0, 56.0, p.shadow_deep)
-        .motion(motion::SNAPPY)
-        .modal(true, |st: &mut State| st.picker_open = None)
+        .fill(Color::srgba(0x18191CF7))
+        .border_gradient(1.0, Color::srgba(0xFFFFFF24), Color::srgba(0xFFFFFF0A))
+        .shadow(30.0, 90.0, Color::srgba(0x000000B8))
+        .transition(Transition::scale(0.97).springs(motion::pair::SETTLE))
+        .modal(true, close);
+    el().key(format!("{key}-scrim"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .padding(24.0)
+        .center()
+        .fill(p.bg.alpha(0.62))
+        .backdrop_blur(14.0)
+        .child(surface)
+}
+
+pub fn view(c: &Ctx, mode: PickerMode) -> El {
+    let (s, p) = (c.s, &c.p);
+    let found = matches(s);
+    let cursor = s.picker_cursor.min(found.len().saturating_sub(1));
+    let search = row()
+        .w_full()
+        .h(60.0)
+        .px(22.0)
+        .gap(12.0)
+        .items_center()
+        .child(ui_icon_el(&icons::SEARCH, 18.0, p.muted))
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    row()
-                        .items_center()
-                        .gap(9.0)
-                        .child(assets::ui_icon_el(&assets::icons::GRID, 18.0, p.gold))
-                        .child(text(title).font(ty::PAGE_TITLE).color(p.text)),
+            text_input(&s.picker_search, ty::HEADING)
+                .key("picker-search")
+                .label("Search champions")
+                .placeholder(
+                    match mode {
+                        PickerMode::Champion => "Find a champion",
+                        PickerMode::Matchup => "Who are you against?",
+                    },
+                    p.faint,
                 )
-                .child(header_right),
+                .color(p.text)
+                .grow(1.0)
+                .shrink()
+                .autofocus()
+                .on_edit(|s: &mut State| &mut s.picker_search)
+                .on_input_change(|s: &mut State, _| s.picker_cursor = 0)
+                .on_input_key(move |s: &mut State, ev, tx| on_key(s, mode, ev, tx)),
         )
-        .child(search_bar)
-        .child(tags_row)
+        .child(text("Esc").font(ty::LABEL).color(p.faint));
+    let all = segment("class", "class-all", None, Some("All"), s.picker_tag.is_none(), p, |s: &mut State| {
+        s.picker_tag = None;
+        s.picker_cursor = 0;
+    });
+    let classes = segments(std::iter::once(all).chain(CLASSES.map(|tag| {
+        segment("class", &format!("class-{tag}"), None, Some(tag), s.picker_tag == Some(tag), p, move |s: &mut State| {
+            s.picker_tag = Some(tag);
+            s.picker_cursor = 0;
+        })
+    })));
+    let results = if found.is_empty() {
+        let message = if s.dd.is_none() { "Champions are still loading." } else { "No champion by that name." };
+        el().w_full().py(80.0).center().child(text(message).font(ty::BODY).color(p.muted))
+    } else {
+        el().w_full()
+            .equal_columns(COLUMNS)
+            .gap(4.0)
+            .children(found.iter().enumerate().map(|(i, champ)| tile(c, champ, i == cursor, mode)))
+    };
+    let content = col()
+        .h_full()
+        .max_h(620.0)
+        .child(search)
+        .child(el().w_full().h(1.0).fill(p.line))
+        .child(row().px(20.0).py(12.0).child(classes))
         .child(
             col()
+                .key("picker-results")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(grid),
+                .px(16.0)
+                .pb(16.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_edge_fade(20.0)
+                .child(results),
         );
+    dialog("picker", 820.0, p, |s| s.picker_open = None, content)
+}
 
-    el().key("picker-scrim")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(p.scrim)
-        .backdrop_blur(8.0)
-        .center()
-        .padding(24.0)
-        .raise()
-        .child(panel)
+fn tile(c: &Ctx, champ: &ChampMeta, on: bool, mode: PickerMode) -> El {
+    let p = &c.p;
+    let (name, key) = (champ.name.clone(), champ.key.clone());
+    pressable(
+        col()
+            .key(format!("pick-{}", champ.key))
+            .w_full()
+            .py(9.0)
+            .gap(7.0)
+            .items_center()
+            .radius(14.0)
+            .fill(if on { Color::srgba(0xFFFFFF17) } else { Color::TRANSPARENT }),
+        p,
+        move |s: &mut State| choose_champion(s, mode, &name, &key),
+    )
+    .label(&champ.name)
+    .child(c.portrait(&champ.key, &champ.name, 54.0))
+    .child(
+        text(&champ.name)
+            .font(ty::SMALL)
+            .color(if on { p.text } else { p.muted })
+            .truncate(),
+    )
+}
+
+fn on_key(s: &mut State, mode: PickerMode, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let count = matches(s).len();
+    if count == 0 {
+        return false;
+    }
+    let last = count - 1;
+    let at = s.picker_cursor.min(last);
+    s.picker_cursor = match ev.key {
+        Key::Down => (at + COLUMNS).min(last),
+        Key::Up => at.saturating_sub(COLUMNS),
+        // Left and right belong to the caret until there is nothing left to edit.
+        Key::Right if s.picker_search.text.is_empty() => (at + 1).min(last),
+        Key::Left if s.picker_search.text.is_empty() => at.saturating_sub(1),
+        Key::Enter => {
+            let champ = matches(s)[at];
+            let (name, key) = (champ.name.clone(), champ.key.clone());
+            tx.instant();
+            choose_champion(s, mode, &name, &key);
+            return true;
+        }
+        _ => return false,
+    };
+    let key = format!("pick-{}", matches(s)[s.picker_cursor].key);
+    tx.instant();
+    tx.scroll_into_view(key);
+    true
 }
