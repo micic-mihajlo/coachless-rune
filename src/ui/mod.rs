@@ -1,28 +1,32 @@
 //! Application state, the actions that change it, and the root view.
 
+pub mod account;
 pub mod builds;
 pub mod chrome;
 pub mod compare;
+pub mod home;
 pub mod lcu_view;
 pub mod parts;
 pub mod picker;
 pub mod roulette;
-pub mod settings;
 pub mod theme;
 pub mod tierlist;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rune::credentials::Credentials;
 use rune::{Cx, El, Latest, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el};
 
+use crate::account::Account;
 use crate::api::{self, Query};
 use crate::assets::{self, AssetStore};
 use crate::coachless::{
-    BuildReport, CoachlessAuth, DDragonData, FunBuildEntry, PatchScope, RankBracket,
-    RecommendedBuild, Role, TierEntry, load_coachless_auth,
+    BuildReport, DDragonData, FunBuildEntry, PatchScope, RankBracket, RecommendedBuild, Role,
+    TierEntry,
 };
 use crate::lcu::{ImportPlan, Imported, LcuState, import_build, poll_lcu};
+use crate::recent::{self, Recent};
 use parts::Ctx;
 
 const LCU_POLL_SECONDS: f64 = 3.0;
@@ -31,6 +35,7 @@ const SPIN_STEPS: usize = 18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
+    Home,
     Builds,
     TierList,
     Roulette,
@@ -38,10 +43,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Builds, Tab::TierList, Tab::Roulette, Tab::ChampSelect];
+    pub const ALL: [Tab; 5] =
+        [Tab::Home, Tab::Builds, Tab::TierList, Tab::Roulette, Tab::ChampSelect];
 
     pub fn label(self) -> &'static str {
         match self {
+            Tab::Home => "Home",
             Tab::Builds => "Builds",
             Tab::TierList => "Tier list",
             Tab::Roulette => "Roulette",
@@ -87,17 +94,13 @@ pub enum Load {
     Loading,
 }
 
-/// Where the Pro session stands. Credentials live in memory only.
+/// Progress of the sign-in form. Who is signed in lives in [`State::account`].
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub enum Session {
+pub enum SignIn {
     #[default]
-    None,
+    Idle,
     Checking,
-    /// Accepted by Coachless.
-    Active,
-    /// Loaded from the environment or `.env`; not checked yet.
-    FromEnv,
-    Rejected(String),
+    Failed(String),
 }
 
 pub struct Toast {
@@ -117,7 +120,7 @@ pub struct Pinned {
 }
 
 pub enum BuildResult {
-    Meta(Box<Result<DDragonData, String>>, CoachlessAuth),
+    Meta(Box<Result<DDragonData, String>>, Account, Vec<Recent>),
     Report(Result<BuildReport, String>),
 }
 
@@ -133,7 +136,9 @@ pub struct State {
     pub scope: PatchScope,
     pub dd: Option<Arc<DDragonData>>,
 
+    pub recent: Vec<Recent>,
     pub role: Role,
+    /// Empty until the player opens a champion.
     pub champ_name: String,
     pub champ_key: String,
     pub vs_name: String,
@@ -162,11 +167,12 @@ pub struct State {
     pub picker_tag: Option<&'static str>,
     pub picker_cursor: usize,
 
-    pub settings_open: bool,
-    pub cookie_edit: TextEdit,
-    pub header_edit: TextEdit,
-    pub auth: CoachlessAuth,
-    pub session: Session,
+    pub account_open: bool,
+    pub account: Account,
+    pub sign_in: SignIn,
+    pub email_edit: TextEdit,
+    pub password_edit: TextEdit,
+    pub remember: bool,
 
     pub lcu: LcuState,
     lcu_next_poll: Option<f64>,
@@ -180,20 +186,21 @@ pub struct State {
     list_worker: Latest<ListResult>,
     lcu_worker: Latest<LcuState>,
     import_worker: Latest<Result<Imported, String>>,
-    session_worker: Latest<(CoachlessAuth, Result<(), String>)>,
+    sign_in_worker: Latest<Result<(Account, bool), String>>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
-            tab: Tab::Builds,
+            tab: Tab::Home,
             menu: None,
             rank: RankBracket::EmeraldPlus,
             scope: PatchScope::default(),
             dd: None,
-            role: Role::Bot,
-            champ_name: "Kog'Maw".into(),
-            champ_key: "KogMaw".into(),
+            recent: Vec::new(),
+            role: Role::Mid,
+            champ_name: String::new(),
+            champ_key: String::new(),
             vs_name: String::new(),
             vs_key: String::new(),
             report: None,
@@ -217,11 +224,12 @@ impl Default for State {
             picker_search: TextEdit::new(""),
             picker_tag: None,
             picker_cursor: 0,
-            settings_open: false,
-            cookie_edit: TextEdit::new(""),
-            header_edit: TextEdit::new(""),
-            auth: CoachlessAuth::default(),
-            session: Session::None,
+            account_open: false,
+            account: Account::default(),
+            sign_in: SignIn::Idle,
+            email_edit: TextEdit::new(""),
+            password_edit: TextEdit::new(""),
+            remember: false,
             lcu: LcuState::default(),
             lcu_next_poll: None,
             importing: false,
@@ -233,7 +241,7 @@ impl Default for State {
             list_worker: Latest::default(),
             lcu_worker: Latest::default(),
             import_worker: Latest::default(),
-            session_worker: Latest::default(),
+            sign_in_worker: Latest::default(),
         }
     }
 }
@@ -244,7 +252,7 @@ impl State {
         self.list_worker.set_waker(waker.clone());
         self.lcu_worker.set_waker(waker.clone());
         self.import_worker.set_waker(waker.clone());
-        self.session_worker.set_waker(waker.clone());
+        self.sign_in_worker.set_waker(waker.clone());
         let dirty = self.assets_dirty.clone();
         self.assets.attach_waker(Arc::new(move || {
             dirty.store(true, Ordering::Release);
@@ -313,7 +321,8 @@ pub fn request_meta(s: &mut State) {
     s.build_load = Load::Loading;
     s.build_error = None;
     s.build_worker.request((), |()| {
-        BuildResult::Meta(Box::new(api::load_metadata()), load_coachless_auth())
+        let account = crate::account::restore(api::API, Credentials::system());
+        BuildResult::Meta(Box::new(api::load_metadata()), account, recent::load())
     });
 }
 
@@ -325,6 +334,9 @@ pub fn request_builds(s: &mut State) {
         request_meta(s);
         return;
     };
+    if s.champ_name.is_empty() {
+        return;
+    }
     let query = Query {
         champion: s.champ_name.clone(),
         role: s.role,
@@ -334,7 +346,7 @@ pub fn request_builds(s: &mut State) {
     };
     s.build_load = Load::Loading;
     s.build_error = None;
-    s.build_worker.request((dd, query, s.auth.clone()), |(dd, q, auth)| {
+    s.build_worker.request((dd, query, s.account.clone()), |(dd, q, auth)| {
         BuildResult::Report(api::fetch_builds(&dd, &q, &auth))
     });
 }
@@ -346,7 +358,7 @@ fn request_list(s: &mut State) {
     let Some(dd) = s.dd.clone() else {
         return;
     };
-    let (rank, scope, auth) = (s.rank, s.scope, s.auth.clone());
+    let (rank, scope, auth) = (s.rank, s.scope, s.account.clone());
     s.list_load = Load::Loading;
     s.list_error = None;
     if s.tab == Tab::Roulette {
@@ -377,7 +389,7 @@ fn request_lcu(s: &mut State) {
 pub fn refresh(s: &mut State) {
     match s.tab {
         Tab::Builds => request_builds(s),
-        Tab::TierList | Tab::Roulette => request_list(s),
+        Tab::Home | Tab::TierList | Tab::Roulette => request_list(s),
         Tab::ChampSelect => {
             request_lcu(s);
             request_builds(s);
@@ -391,9 +403,14 @@ pub fn refresh(s: &mut State) {
 
 pub fn open_tab(s: &mut State, tab: Tab) {
     s.tab = tab;
+    if tab == Tab::Home && s.tl_role != Role::All {
+        // Home compares lanes, so it needs the whole list back.
+        s.tl_role = Role::All;
+        s.tier_list.clear();
+    }
     let empty = match tab {
         Tab::Builds => s.report.is_none() && s.build_load == Load::Idle,
-        Tab::TierList => s.tier_list.is_empty(),
+        Tab::Home | Tab::TierList => s.tier_list.is_empty(),
         Tab::Roulette => s.fun_builds.is_empty(),
         Tab::ChampSelect => {
             request_lcu(s);
@@ -410,7 +427,7 @@ pub fn change_filters(s: &mut State, change: impl FnOnce(&mut State)) {
     change(s);
     s.tier_list.clear();
     s.fun_builds.clear();
-    if matches!(s.tab, Tab::TierList | Tab::Roulette) {
+    if matches!(s.tab, Tab::Home | Tab::TierList | Tab::Roulette) {
         request_builds(s);
     }
     refresh(s);
@@ -420,6 +437,15 @@ fn show_champion(s: &mut State, name: &str, key: &str) {
     s.champ_name = name.into();
     s.champ_key = key.into();
     s.build_index = 0;
+}
+
+/// The role a champion is played in most, once the full tier list has loaded.
+fn main_role(s: &State, key: &str) -> Option<Role> {
+    s.tier_list
+        .iter()
+        .filter(|e| s.tl_role == Role::All && e.champion_key == key)
+        .max_by_key(|e| e.games)
+        .map(|e| e.role)
 }
 
 pub fn open_build_for(s: &mut State, name: &str, key: &str, role: Role) {
@@ -456,8 +482,10 @@ pub fn choose_champion(s: &mut State, mode: PickerMode, name: &str, key: &str) {
     match mode {
         PickerMode::Champion => {
             show_champion(s, name, key);
+            // In champ select the draft decides the role.
             if s.tab != Tab::ChampSelect {
                 s.tab = Tab::Builds;
+                s.role = main_role(s, key).unwrap_or(s.role);
             }
             request_builds(s);
         }
@@ -518,33 +546,53 @@ pub fn import(s: &mut State) {
     s.import_worker.request(plan, |p| import_build(&p));
 }
 
-pub fn check_session(s: &mut State) {
-    let field = |e: &TextEdit| Some(e.text.trim().to_string()).filter(|t| !t.is_empty());
-    let auth = CoachlessAuth { cookie: field(&s.cookie_edit), auth_header: field(&s.header_edit) };
-    // A pasted line break would be an invalid header, not a wrong password.
-    let printable = |v: &Option<String>| v.as_ref().is_none_or(|v| v.chars().all(|c| !c.is_control()));
-    if !auth.is_configured() {
-        s.session = Session::Rejected("Paste a cookie or an authorization header first.".into());
-    } else if !printable(&auth.cookie) || !printable(&auth.auth_header) {
-        s.session = Session::Rejected("That contains a line break. Copy just the value.".into());
-    } else if let Some(dd) = s.dd.clone() {
-        s.session = Session::Checking;
-        s.session_worker.request((dd, auth), |(dd, auth)| {
-            let result = api::check_session(&dd, &auth);
-            (auth, result)
-        });
-    } else {
-        s.session = Session::Rejected("Still loading champion data. Try again in a moment.".into());
+pub fn open_account(s: &mut State) {
+    s.menu = None;
+    s.account_open = true;
+    if s.sign_in != SignIn::Checking {
+        s.sign_in = SignIn::Idle;
     }
 }
 
-pub fn end_session(s: &mut State) {
-    s.session_worker.cancel();
-    s.auth = CoachlessAuth::default();
-    s.session = Session::None;
-    s.cookie_edit = TextEdit::new("");
-    s.header_edit = TextEdit::new("");
+pub fn close_account(s: &mut State) {
+    s.account_open = false;
+    s.password_edit = TextEdit::new("");
+}
+
+pub fn sign_in(s: &mut State) {
+    if s.sign_in == SignIn::Checking {
+        return;
+    }
+    let (email, password) = (s.email_edit.text.trim().to_string(), s.password_edit.text.to_string());
+    if email.is_empty() || password.is_empty() {
+        s.sign_in = SignIn::Failed("Enter your email and password.".into());
+        return;
+    }
+    // Startup may still be restoring a saved sign-in, which must not replace this one.
+    if s.dd.is_none() {
+        s.sign_in = SignIn::Failed("Still connecting to Coachless. Try again in a moment.".into());
+        return;
+    }
+    s.sign_in = SignIn::Checking;
+    s.sign_in_worker.request((email, password, s.remember), |(email, password, remember)| {
+        crate::account::sign_in(api::API, Credentials::system(), &email, &password, remember)
+    });
+}
+
+pub fn sign_out(s: &mut State) {
+    let account = std::mem::take(&mut s.account);
+    std::thread::spawn(move || account.sign_out());
     change_filters(s, |s| s.scope.extra = 0);
+}
+
+/// Puts the open champion at the front of the recent list on the home page.
+fn remember_champion(s: &mut State, report: &BuildReport) {
+    recent::remember(&mut s.recent, &report.champion, &report.champion_key, report.role);
+    // Snapshots must not rewrite the player's own history.
+    if !s.is_scene && !rune::is_headless() {
+        let list = s.recent.clone();
+        std::thread::spawn(move || recent::save(&list));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -648,12 +696,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         s.build_load = Load::Idle;
         match result {
-            BuildResult::Meta(meta, auth) => match *meta {
+            BuildResult::Meta(meta, account, recent) => match *meta {
                 Ok(dd) => {
-                    if auth.is_configured() {
-                        s.auth = auth;
-                        s.session = Session::FromEnv;
-                    }
+                    s.account = account;
+                    s.recent = recent;
                     s.dd = Some(Arc::new(dd));
                     request_builds(s);
                     if s.tab != Tab::Builds {
@@ -665,6 +711,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             BuildResult::Report(Ok(report)) => {
                 s.champ_name = report.champion.clone();
                 s.champ_key = report.champion_key.clone();
+                remember_champion(s, &report);
                 s.report = Some(report);
                 tx.animated();
             }
@@ -699,21 +746,37 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Err(e) => s.say(e, false),
         }
     }
-    if let Some((auth, result)) = s.session_worker.take() {
+    if let Some(result) = s.sign_in_worker.take() {
         changed = true;
+        s.password_edit = TextEdit::new("");
         match result {
-            Ok(()) => {
-                s.auth = auth;
-                s.session = Session::Active;
-                s.settings_open = false;
-                s.cookie_edit = TextEdit::new("");
-                s.header_edit = TextEdit::new("");
+            Ok((account, saved)) => {
+                s.account = account;
+                s.sign_in = SignIn::Idle;
+                // Without Pro the dialog stays open to say so.
+                s.account_open &= !s.account.has_pro();
                 tx.animated();
-                s.say("Pro session active until you close the app.", true);
+                if !saved {
+                    s.say("Signed in, but Windows couldn't save it. You'll sign in again next time.", false);
+                } else if s.account.has_pro() {
+                    s.say("Signed in. Pro stats are unlocked.", true);
+                }
                 change_filters(s, |_| {});
             }
-            Err(e) => s.session = Session::Rejected(e),
+            Err(e) => {
+                s.sign_in = SignIn::Failed(e);
+                if s.account_open {
+                    tx.focus("password", false);
+                }
+            }
         }
+    }
+    if s.account.ended() {
+        changed = true;
+        s.account = Account::default();
+        s.scope.extra = 0;
+        tx.animated();
+        s.say("Coachless signed you out. Sign in again for Pro stats.", false);
     }
     changed | tick_toast(s, now, tx)
 }
@@ -724,10 +787,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let tint_key = match s.tab {
-        Tab::Builds => Some(s.champ_key.as_str()),
+        Tab::Builds => Some(s.champ_key.as_str()).filter(|k| !k.is_empty()),
         Tab::ChampSelect => s.lcu.local_champion.is_some().then_some(s.champ_key.as_str()),
         Tab::Roulette => s.fun_builds.get(s.roulette_pick).map(|b| b.champion_key.as_str()),
-        Tab::TierList => None,
+        Tab::Home | Tab::TierList => None,
     };
     let c = Ctx {
         s,
@@ -740,6 +803,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         h: cx.window_height(),
     };
     let stage = match s.tab {
+        Tab::Home => home::view(&c),
         Tab::Builds => builds::view(&c),
         Tab::TierList => tierlist::view(&c),
         Tab::Roulette => roulette::view(&c),
@@ -767,8 +831,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(mode) = s.picker_open {
         root = root.child(picker::view(&c, mode));
     }
-    if s.settings_open {
-        root = root.child(settings::view(&c));
+    if s.account_open {
+        root = root.child(account::view(&c));
     }
     if let Some(toast) = &s.toast {
         root = root.child(chrome::toast(&c, toast));
@@ -851,13 +915,37 @@ mod tests {
     }
 
     #[test]
-    fn pasted_line_breaks_are_rejected_before_any_request() {
+    fn champions_open_in_their_main_role_except_during_a_draft() {
+        let mut s = State::default();
+        scenes::tier_list(&mut s);
+        s.role = Role::Bot;
+        choose_champion(&mut s, PickerMode::Champion, "Thresh", "Thresh");
+        assert_eq!((s.tab, s.role), (Tab::Builds, Role::Support));
+        s.tab = Tab::ChampSelect;
+        s.role = Role::Mid;
+        choose_champion(&mut s, PickerMode::Champion, "Thresh", "Thresh");
+        assert_eq!((s.tab, s.role), (Tab::ChampSelect, Role::Mid));
+    }
+
+    #[test]
+    fn home_drops_a_tier_list_filtered_to_one_role() {
+        let mut s = State::default();
+        scenes::tier_list(&mut s);
+        open_tab(&mut s, Tab::Home);
+        assert!(!s.tier_list.is_empty());
+        s.tl_role = Role::Jungle;
+        open_tab(&mut s, Tab::Home);
+        assert!(s.tier_list.is_empty() && s.tl_role == Role::All);
+    }
+
+    #[test]
+    fn an_incomplete_sign_in_never_sends_a_request() {
         let mut s = demo();
-        check_session(&mut s);
-        assert!(matches!(s.session, Session::Rejected(_)));
-        s.cookie_edit = TextEdit::new("session=a\nb");
-        check_session(&mut s);
-        assert!(matches!(&s.session, Session::Rejected(m) if m.contains("line break")));
-        assert!(!s.auth.is_configured());
+        s.email_edit = TextEdit::new("me@x.gg");
+        sign_in(&mut s);
+        assert!(matches!(s.sign_in, SignIn::Failed(_)));
+        s.password_edit = TextEdit::new("pw");
+        close_account(&mut s);
+        assert!(s.password_edit.text.is_empty());
     }
 }

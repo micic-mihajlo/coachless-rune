@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
 mod api;
 mod assets;
 mod coachless;
 mod lcu;
+mod recent;
 mod scenes;
 mod shell;
 mod ui;
@@ -18,12 +20,12 @@ use ui::{PickerMode, State, Tab, open_picker, open_tab, poll, request_meta, view
 
 /// Shortcuts are used constantly, so their results appear at once with no animation.
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    let modal = s.picker_open.is_some() || s.settings_open;
+    let modal = s.picker_open.is_some() || s.account_open;
     match &event.key {
         Key::Text(t) if t == "/" && !modal => open_picker(s, PickerMode::Champion),
         Key::Command('k' | 'K') if s.picker_open.is_some() => s.picker_open = None,
         Key::Command('k' | 'K') if !modal => open_picker(s, PickerMode::Champion),
-        Key::Command(digit @ '1'..='4') if !modal => {
+        Key::Command(digit @ '1'..='5') if !modal => {
             open_tab(s, Tab::ALL[*digit as usize - '1' as usize]);
         }
         _ => return false,

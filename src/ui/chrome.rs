@@ -4,9 +4,10 @@
 use rune::{Align, Color, Cursor, El, Side, Transition, Vec2, col, el, row, text};
 use rune::tok::motion;
 
+use super::account::avatar;
 use super::parts::Ctx;
-use super::theme::{button, icon_button, pressable, segment, segments, selection_pill, ty};
-use super::{Menu, PickerMode, Session, State, Tab, Toast, change_filters, open_picker, open_tab};
+use super::theme::{button, pressable, segment, segments, selection_pill, ty};
+use super::{Menu, PickerMode, State, Tab, Toast, change_filters, open_account, open_picker, open_tab};
 use crate::assets::{icons, ui_icon_el};
 use crate::coachless::RankBracket;
 
@@ -73,16 +74,14 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
         .dd
         .as_ref()
         .map_or_else(|| "Patch".into(), |d| d.patch_label(s.scope));
-    let account = icon_button("open-settings", &icons::KEY, "Coachless Pro session", p, |s: &mut State| {
-        s.menu = None;
-        s.settings_open = true;
-    })
-    .children(s.auth.is_configured().then(|| {
-        el().pin(None, Some(6.0), Some(6.0), None)
-            .size(6.0, 6.0)
-            .radius(3.0)
-            .fill(p.good)
-    }));
+    let account = match s.account.email() {
+        Some(email) => pressable(el().key("open-account").size(32.0, 32.0).radius(16.0).center(), p, open_account)
+            .label("Your Coachless account")
+            .help(email)
+            .child(avatar(email, 26.0, p)),
+        None => pressable(row().key("open-account").h(32.0).px(10.0).items_center().radius(9.0), p, open_account)
+            .child(text("Sign in").font(ty::LABEL_STRONG).color(p.text)),
+    };
 
     row()
         .key("titlebar")
@@ -93,7 +92,7 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
         .gap(if c.compact() { 12.0 } else { 20.0 })
         .items_center()
         // Splash art shows through more strongly than table rows scrolling underneath.
-        .fill(p.bg.alpha(if s.tab == Tab::TierList { 0.7 } else { 0.55 }))
+        .fill(p.bg.alpha(if matches!(s.tab, Tab::Home | Tab::TierList) { 0.7 } else { 0.55 }))
         .backdrop_blur(24.0)
         .window_drag()
         .child(
@@ -113,7 +112,8 @@ pub fn titlebar(c: &Ctx, trailing: f32) -> El {
             row()
                 .items_center()
                 .gap(4.0)
-                .child(search)
+                // Home has its own, larger search.
+                .children((s.tab != Tab::Home).then_some(search))
                 .child(filter("patch-menu", patch, Menu::Patch))
                 .child(filter("rank-menu", s.rank.label().into(), Menu::Rank))
                 .child(account),
@@ -176,13 +176,12 @@ fn patch_menu(c: &Ctx) -> El {
     let Some(dd) = &s.dd else {
         return col().child(el().padding(10.0).child(text("Patches are still loading.").font(ty::LABEL).color(p.muted)));
     };
-    let pro = s.auth.is_configured();
+    let pro = s.account.has_pro();
     let combine = segments([0, 1, 2].map(|extra| {
         let label = ["1 patch", "2", "3"][extra as usize];
         segment("combine", &format!("combine-{extra}"), None, Some(label), s.scope.extra == extra, p, move |s: &mut State| {
-            if extra > 0 && !s.auth.is_configured() {
-                s.menu = None;
-                s.settings_open = true;
+            if extra > 0 && !s.account.has_pro() {
+                open_account(s);
             } else {
                 change_filters(s, |s| s.scope.extra = extra);
             }
@@ -247,12 +246,8 @@ pub fn toast(c: &Ctx, toast: &Toast) -> El {
         .child(card)
 }
 
-/// Opens the session dialog from a locked feature.
+/// Opens the account dialog from a locked feature.
 pub fn unlock_button(c: &Ctx, key: &str) -> El {
-    let label = if matches!(c.s.session, Session::Active | Session::FromEnv) {
-        "Check session"
-    } else {
-        "Add Pro session"
-    };
-    button(key, Some(&icons::KEY), label, &c.p, |s: &mut State| s.settings_open = true)
+    let label = if c.s.account.email().is_some() { "View account" } else { "Sign in" };
+    button(key, Some(&icons::KEY), label, &c.p, open_account)
 }

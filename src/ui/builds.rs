@@ -23,6 +23,15 @@ const SKILLS: [&str; 4] = ["Q", "W", "E", "R"];
 
 pub fn view(c: &Ctx) -> El {
     let s = c.s;
+    if s.champ_name.is_empty() {
+        let find = primary_button("find", Some(&icons::SEARCH), "Find a champion", &c.p, |s: &mut State| {
+            open_picker(s, PickerMode::Champion);
+        });
+        let body = "Pick a champion to see their build path, runes and skill order.";
+        return c.page(
+            col().h(c.h).pt(TITLEBAR_H).justify_center().child(empty_state("No champion open", body, Some(find), &c.p)),
+        );
+    }
     let page = col().w_full().pb(48.0).child(c.wash([0.72, 0.0], 0.15)).child(hero(c));
     let body = match s.shown_report() {
         _ if s.build_error.is_some() => {

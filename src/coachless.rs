@@ -3,8 +3,6 @@
 
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::fmt;
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -332,28 +330,6 @@ impl DDragonData {
     }
 }
 
-/// Coachless Pro credentials. `Debug` never prints the values.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct CoachlessAuth {
-    pub cookie: Option<String>,
-    pub auth_header: Option<String>,
-}
-
-impl CoachlessAuth {
-    pub fn is_configured(&self) -> bool {
-        self.cookie.is_some() || self.auth_header.is_some()
-    }
-}
-
-impl fmt::Debug for CoachlessAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CoachlessAuth")
-            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
-            .field("auth_header", &self.auth_header.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct RoleSummary {
     pub role: Role,
@@ -650,79 +626,6 @@ pub fn apply_champion_aliases(champs_by_norm: &mut HashMap<String, i64>) {
     }
 }
 
-/// Parse a simple `.env` file payload into key-value pairs.
-pub fn parse_dotenv_str(raw: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let stripped = trimmed
-            .strip_prefix("export ")
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        let Some((k, v)) = stripped.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let mut val = v.trim();
-        if ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
-            && val.len() >= 2
-        {
-            val = &val[1..val.len() - 1];
-        }
-        if !val.is_empty() {
-            map.insert(key.to_string(), val.to_string());
-        }
-    }
-    map
-}
-
-fn read_dotenv_map() -> HashMap<String, String> {
-    let mut candidates = vec![Path::new(".env").to_path_buf()];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(".env"));
-    }
-    for path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            return parse_dotenv_str(&raw);
-        }
-    }
-    HashMap::new()
-}
-
-/// Load optional Coachless Pro credentials from environment variables or a local `.env` file.
-pub fn load_coachless_auth() -> CoachlessAuth {
-    let env_cookie = std::env::var("COACHLESS_COOKIE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let env_auth = std::env::var("COACHLESS_AUTH_HEADER")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if env_cookie.is_some() && env_auth.is_some() {
-        return CoachlessAuth {
-            cookie: env_cookie,
-            auth_header: env_auth,
-        };
-    }
-
-    let dotenv = read_dotenv_map();
-    CoachlessAuth {
-        cookie: env_cookie.or_else(|| dotenv.get("COACHLESS_COOKIE").cloned()),
-        auth_header: env_auth.or_else(|| dotenv.get("COACHLESS_AUTH_HEADER").cloned()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,26 +808,5 @@ mod tests {
         for r in Role::ALL_PLAYABLE {
             assert_eq!(Role::from_api_id(r.api_id()), r);
         }
-    }
-
-    #[test]
-    fn test_parse_dotenv_str() {
-        let raw = r#"
-            # Comment line
-            COACHLESS_COOKIE="session=abc=123; theme=dark"
-            export COACHLESS_AUTH_HEADER='Bearer tok_xyz'
-            EMPTY_VAL=
-            NO_EQUALS_LINE
-        "#;
-        let map = parse_dotenv_str(raw);
-        assert_eq!(
-            map.get("COACHLESS_COOKIE").map(String::as_str),
-            Some("session=abc=123; theme=dark")
-        );
-        assert_eq!(
-            map.get("COACHLESS_AUTH_HEADER").map(String::as_str),
-            Some("Bearer tok_xyz")
-        );
-        assert!(!map.contains_key("EMPTY_VAL"));
     }
 }

@@ -98,7 +98,9 @@ impl Ctx<'_> {
             let (x, y) = (-w * FRAME, -h * FRAME);
             frame = frame.child(
                 el().pin(Some(x), Some(y), Some(x), Some(y))
-                    .pixels_fit(px, SurfaceFit::Fill),
+                    .pixels_fit(px, SurfaceFit::Fill)
+                    // Shorter frames lose the feet, never the face.
+                    .surface_anchor(Align::Center, Align::Start),
             );
         }
         frame

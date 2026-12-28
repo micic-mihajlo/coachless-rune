@@ -5,12 +5,15 @@ use std::sync::Arc;
 
 use rune::TextEdit;
 
+use crate::account::Account;
 use crate::api::{parse_builds, parse_metadata, parse_slot, parse_tier_list};
 use crate::coachless::{BuildReport, DDragonData, FunBuildEntry, Pro, RecommendedBuild, Role, Slot};
 use crate::lcu::{DraftSlot, LcuState};
-use crate::ui::{Load, Menu, PickerMode, Session, State, Tab, open_picker, toggle_compare};
+use crate::recent::remember;
+use crate::ui::{Load, Menu, PickerMode, SignIn, State, Tab, open_picker, toggle_compare};
 
 pub const ALL: &[(&str, fn(&mut State))] = &[
+    ("home", home),
     ("demo", builds),
     ("matchup", matchup),
     ("pro", pro),
@@ -21,7 +24,9 @@ pub const ALL: &[(&str, fn(&mut State))] = &[
     ("standby", standby),
     ("picker", picker),
     ("patches", patches),
-    ("settings", settings),
+    ("sign-in", sign_in),
+    ("account", account),
+    ("no-champion", no_champion),
     ("empty", empty_role),
     ("error", error),
 ];
@@ -91,6 +96,24 @@ fn show(s: &mut State, report: BuildReport) {
     s.report = Some(report);
 }
 
+fn home(s: &mut State) {
+    tier_list(s);
+    s.tab = Tab::Home;
+    for (name, key, role) in [
+        ("Thresh", "Thresh", Role::Support),
+        ("Lee Sin", "LeeSin", Role::Jungle),
+        ("Ahri", "Ahri", Role::Mid),
+        ("Jax", "Jax", Role::Top),
+        ("Jinx", "Jinx", Role::Bot),
+    ] {
+        remember(&mut s.recent, name, key, role);
+    }
+}
+
+fn no_champion(s: &mut State) {
+    base(s, Tab::Builds);
+}
+
 pub fn builds(s: &mut State) {
     base(s, Tab::Builds);
     show(s, report("kogmaw_bot", "Kog'Maw", Role::Bot));
@@ -108,8 +131,7 @@ fn matchup(s: &mut State) {
 
 fn pro(s: &mut State) {
     matchup(s);
-    s.session = Session::Active;
-    s.auth.auth_header = Some("scene".into());
+    s.account = Account::preview("you@example.com", true);
     if let Some(r) = &mut s.report {
         r.matchup = Some(Pro::Ready(()));
         r.skills = Pro::Ready(vec![1, 0, 2, 1, 1, 3, 1, 0, 1, 0, 3, 0, 0, 2, 2, 3, 2, 2]);
@@ -222,11 +244,18 @@ fn patches(s: &mut State) {
     s.menu = Some(Menu::Patch);
 }
 
-fn settings(s: &mut State) {
-    builds(s);
-    s.settings_open = true;
-    s.cookie_edit = TextEdit::new("not-a-real-cookie");
-    s.session = Session::Rejected("Coachless didn't accept this session. Sign in again and copy a fresh one.".into());
+fn sign_in(s: &mut State) {
+    home(s);
+    s.account_open = true;
+    s.remember = true;
+    s.email_edit = TextEdit::new("you@example.com");
+    s.sign_in = SignIn::Failed("That email and password don't match.".into());
+}
+
+fn account(s: &mut State) {
+    home(s);
+    s.account_open = true;
+    s.account = Account::preview("you@example.com", true);
 }
 
 fn empty_role(s: &mut State) {
@@ -245,5 +274,8 @@ fn empty_role(s: &mut State) {
 
 fn error(s: &mut State) {
     base(s, Tab::Builds);
+    s.champ_name = "Kog'Maw".into();
+    s.champ_key = "KogMaw".into();
+    s.role = Role::Bot;
     s.build_error = Some("Can't reach Coachless. Check your connection.".into());
 }

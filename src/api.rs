@@ -8,7 +8,7 @@
 //!   skill order accept `matchupChampionIds`, and both need Pro.
 
 use reqwest::StatusCode;
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::blocking::Client;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -16,13 +16,15 @@ use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
 
+use crate::account::Account;
 use crate::coachless::{
-    BuildReport, ChampMeta, CoachlessAuth, DDragonData, FunBuildEntry, Patch, PatchScope, Pro,
+    BuildReport, ChampMeta, DDragonData, FunBuildEntry, Patch, PatchScope, Pro,
     RankBracket, RecommendedBuild, Role, RoleSummary, RuneMeta, RuneTree, SkillOrder, Slot,
     SlotItems, SpellDuo, Stat, TierEntry, apply_champion_aliases, normalize_name, tier_label,
 };
 
-const API: &str = "https://api.coachless.gg/api";
+pub const API: &str = "https://api.coachless.gg/api";
+pub const OFFLINE: &str = "Can't reach Coachless. Check your connection.";
 const DDRAGON: &str = "https://ddragon.leagueoflegends.com";
 
 /// Fewer games than this and a WPA value is mostly noise.
@@ -45,7 +47,7 @@ pub struct Query {
 }
 
 enum ApiError {
-    /// 401 or 403: the endpoint or filter needs a (valid) Pro session.
+    /// 401 or 403: the endpoint or filter needs Pro.
     Locked,
     Other(String),
 }
@@ -53,7 +55,7 @@ enum ApiError {
 impl ApiError {
     fn message(self) -> String {
         match self {
-            ApiError::Locked => "This needs a Coachless Pro session.".into(),
+            ApiError::Locked => "This needs Coachless Pro.".into(),
             ApiError::Other(m) => m,
         }
     }
@@ -67,25 +69,30 @@ static CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
         .map_err(|e| format!("Could not start the HTTP client: {e}"))
 });
 
-fn client() -> Result<&'static Client, String> {
+pub fn client() -> Result<&'static Client, String> {
     CLIENT.as_ref().map_err(Clone::clone)
 }
 
-fn with_auth(mut req: RequestBuilder, auth: &CoachlessAuth) -> RequestBuilder {
-    if let Some(cookie) = &auth.cookie {
-        req = req.header("Cookie", cookie);
-    }
-    if let Some(header) = &auth.auth_header {
-        req = req.header("Authorization", header);
-    }
-    req
+fn post<T: DeserializeOwned>(path: &str, body: &Value, auth: &Account) -> Result<T, ApiError> {
+    post_url(&format!("{API}/{path}"), body, auth)
 }
 
-fn post<T: DeserializeOwned>(path: &str, body: &Value, auth: &CoachlessAuth) -> Result<T, ApiError> {
+fn post_url<T: DeserializeOwned>(url: &str, body: &Value, auth: &Account) -> Result<T, ApiError> {
     let http = client().map_err(ApiError::Other)?;
-    let resp = with_auth(http.post(format!("{API}/{path}")).json(body), auth)
-        .send()
-        .map_err(|_| ApiError::Other("Can't reach Coachless. Check your connection.".into()))?;
+    let send = |token: Option<&String>| {
+        let mut req = http.post(url).json(body);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        req.send().map_err(|_| ApiError::Other(OFFLINE.into()))
+    };
+    let token = auth.bearer(None).map_err(ApiError::Other)?;
+    let mut resp = send(token.as_ref())?;
+    // Coachless can refuse a token before this PC's clock says it expired: refresh it once.
+    if token.is_some() && resp.status() == StatusCode::UNAUTHORIZED {
+        let token = auth.bearer(token.as_deref()).map_err(ApiError::Other)?;
+        resp = send(token.as_ref())?;
+    }
     match resp.status() {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ApiError::Locked),
         s if !s.is_success() => Err(ApiError::Other(format!("Coachless returned an error ({s})."))),
@@ -278,7 +285,7 @@ fn filters(
     Ok(f)
 }
 
-fn recommended(common: &Value, auth: &CoachlessAuth) -> Result<Value, ApiError> {
+fn recommended(common: &Value, auth: &Account) -> Result<Value, ApiError> {
     post(
         "ChampionWinprob/GetRecommendedBuilds",
         &json!({ "commonFilters": common }),
@@ -309,7 +316,7 @@ fn fetch_slot(
     common: &Value,
     slot: Slot,
     role: Role,
-    auth: &CoachlessAuth,
+    auth: &Account,
 ) -> Result<SlotItems, ApiError> {
     let (item_type, positions) = slot_filter(slot, role);
     let rows: Value = post(
@@ -347,8 +354,8 @@ pub fn parse_slot(dd: &DDragonData, slot: Slot, rows: &Value) -> SlotItems {
     SlotItems { slot, items }
 }
 
-fn fetch_skills(common: &Value, auth: &CoachlessAuth) -> Pro<SkillOrder> {
-    if !auth.is_configured() {
+fn fetch_skills(common: &Value, auth: &Account) -> Pro<SkillOrder> {
+    if !auth.has_pro() {
         return Pro::Locked;
     }
     match post::<Value>(
@@ -377,23 +384,23 @@ pub fn parse_skills(v: &Value) -> Pro<SkillOrder> {
     }
 }
 
-pub fn fetch_builds(dd: &DDragonData, q: &Query, auth: &CoachlessAuth) -> Result<BuildReport, String> {
+pub fn fetch_builds(dd: &DDragonData, q: &Query, auth: &Account) -> Result<BuildReport, String> {
     let (id, name) = dd
         .resolve_champion(&q.champion)
         .ok_or_else(|| format!("No champion called \u{201c}{}\u{201d}.", q.champion))?;
     let vs = dd.resolve_champion(&q.vs);
     let mut notes = Vec::new();
 
-    // Combined patches always need Pro; without a session, don't spend a request finding out.
+    // Combined patches always need Pro; without it, don't spend a request finding out.
     let mut scope = q.scope;
-    if scope.extra > 0 && !auth.is_configured() {
+    if scope.extra > 0 && !auth.has_pro() {
         scope.extra = 0;
-        notes.push("Combining patches needs a Pro session. Showing one patch.".to_string());
+        notes.push("Combining patches needs Coachless Pro. Showing one patch.".to_string());
     }
     let base = filters(dd, Some(id), q.role, q.rank, scope, None)?;
     let vs_id = vs.as_ref().map(|v| v.0);
     let matchup = vs_id
-        .filter(|_| auth.is_configured())
+        .filter(|_| auth.has_pro())
         .map(|v| filters(dd, Some(id), q.role, q.rank, scope, Some(v)))
         .transpose()?;
 
@@ -426,7 +433,7 @@ pub fn fetch_builds(dd: &DDragonData, q: &Query, auth: &CoachlessAuth) -> Result
 
     let mut data = match builds {
         Err(ApiError::Locked) if scope.extra > 0 => {
-            notes.push("Coachless refused this Pro session. Showing one patch.".into());
+            notes.push("Coachless wouldn't combine these patches. Showing one patch.".into());
             scope.extra = 0;
             let single = filters(dd, Some(id), q.role, q.rank, scope, None)?;
             slots = load_slots(&single);
@@ -627,7 +634,7 @@ fn tier_rows(
     role: Role,
     rank: RankBracket,
     scope: PatchScope,
-    auth: &CoachlessAuth,
+    auth: &Account,
 ) -> Result<Vec<Value>, String> {
     let run = |scope| {
         let common = filters(dd, None, role, rank, scope, None).map_err(ApiError::Other)?;
@@ -641,7 +648,7 @@ fn tier_rows(
     .map_err(ApiError::message)
 }
 
-fn fetch_roles(dd: &DDragonData, id: i64, scope: PatchScope, auth: &CoachlessAuth) -> Vec<RoleSummary> {
+fn fetch_roles(dd: &DDragonData, id: i64, scope: PatchScope, auth: &Account) -> Vec<RoleSummary> {
     let mut roles: Vec<RoleSummary> = tier_rows(dd, Role::All, RankBracket::All, scope, auth)
         .unwrap_or_default()
         .iter()
@@ -665,7 +672,7 @@ pub fn fetch_tier_list(
     role: Role,
     rank: RankBracket,
     scope: PatchScope,
-    auth: &CoachlessAuth,
+    auth: &Account,
 ) -> Result<Vec<TierEntry>, String> {
     Ok(parse_tier_list(dd, role, &tier_rows(dd, role, rank, scope, auth)?))
 }
@@ -699,7 +706,7 @@ pub fn fetch_fun_builds(
     role: Role,
     rank: RankBracket,
     scope: PatchScope,
-    auth: &CoachlessAuth,
+    auth: &Account,
 ) -> Result<Vec<FunBuildEntry>, String> {
     let rows = tier_rows(dd, role, rank, scope, auth)?;
     let single = PatchScope { extra: 0, ..scope };
@@ -749,7 +756,7 @@ fn fun_build(
     row: &Value,
     rank: RankBracket,
     scope: PatchScope,
-    auth: &CoachlessAuth,
+    auth: &Account,
 ) -> Option<FunBuildEntry> {
     let id = int(&row["championId"]);
     let role = Role::from_api_id(int(&row["role"]));
@@ -773,23 +780,6 @@ fn fun_build(
         second_item: build.second_item,
         second_item_id: build.second_item_id,
     })
-}
-
-/// Checks a Pro session against an endpoint that only answers with one.
-pub fn check_session(dd: &DDragonData, auth: &CoachlessAuth) -> Result<(), String> {
-    let id = dd.champions.first().map(|c| c.id).ok_or("Champion data hasn't loaded yet.")?;
-    let common = filters(dd, Some(id), Role::Top, RankBracket::All, PatchScope::default(), None)?;
-    match post::<Value>(
-        "ChampionWinprob/GetSkillUpSuggestion",
-        &json!({ "commonFilters": common }),
-        auth,
-    ) {
-        Ok(_) => Ok(()),
-        Err(ApiError::Locked) => {
-            Err("Coachless didn't accept this session. Sign in again and copy a fresh one.".into())
-        }
-        Err(ApiError::Other(m)) => Err(m),
-    }
 }
 
 #[cfg(test)]
@@ -878,9 +868,22 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_never_contains_credentials() {
-        let auth = CoachlessAuth { cookie: Some("sekret".into()), auth_header: Some("Bearer hush".into()) };
-        let shown = format!("{auth:?}");
-        assert!(!shown.contains("sekret") && !shown.contains("hush"));
+    fn a_token_refused_early_is_refreshed_and_the_request_retried() {
+        use crate::account::{sign_in, tests::{jwt, server}};
+        let (url, log) = server(|_, path, auth, _| {
+            let (old, new) = (jwt(true, 9_999_999_999, "old"), jwt(true, 9_999_999_999, "new"));
+            let pair = |t: &str| json!({ "actionResult": 0, "accessToken": t, "refreshToken": "r" });
+            match path {
+                "/Auth/login" => (200, pair(&old)),
+                "/Auth/refresh" => (200, pair(&new)),
+                _ if auth == format!("Bearer {new}") => (200, json!([7])),
+                _ => (401, json!({})),
+            }
+        });
+        let store = rune::credentials::Credentials::memory();
+        let (account, _) = sign_in(&url, store, "me@x.gg", "pw", false).unwrap();
+        let got: Result<Vec<i64>, _> = post_url(&format!("{url}/data"), &json!({}), &account);
+        assert_eq!(got.map_err(ApiError::message), Ok(vec![7]));
+        assert_eq!(*log.lock().unwrap(), ["/Auth/login", "/data", "/Auth/refresh", "/data"]);
     }
 }

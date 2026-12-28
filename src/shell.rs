@@ -11,8 +11,9 @@ const NAME: &str = "Coachless Rune";
 /// Identifies the install, its uninstall entry and the running instance. Must match `id` in
 /// `Cargo.toml`'s `[package.metadata.rune.bundle]`, and must never change once released.
 const APP_ID: &str = "com.coachless-rune.app";
-/// Debug builds run beside an installed copy instead of handing their launch to it.
-const INSTANCE_ID: &str =
+/// Names the running instance and its saved sign-in. Debug builds keep both apart from an
+/// installed copy.
+pub const INSTANCE_ID: &str =
     if cfg!(debug_assertions) { "com.coachless-rune.app.debug" } else { APP_ID };
 
 /// Flags that ask for output rather than a window. `rune::is_headless` covers all of them, but

@@ -6,6 +6,7 @@ Live [Coachless.gg](https://coachless.gg) Win Probability Added (WPA) data, Riot
 
 ## Features
 
+- **Home**: champion search, the champions you opened last, the strongest pick in each lane, rare picks that win, and the most banned.
 - **Builds**: the recommended path from starter to fourth item, the rune page as the client lays it out, summoner spells, and every well-sampled item per slot ranked by WPA. The interface takes its accent colour from the champion's splash art.
 - **Import to League**: one click writes the rune page to your client, and your summoner spells during champ select. It only ever replaces its own page (named `Coachless: …`) and leaves Flash on the key you use.
 - **Compare**: two builds side by side, for one champion or across champions, roles and patches.
@@ -18,7 +19,7 @@ Live [Coachless.gg](https://coachless.gg) Win Probability Added (WPA) data, Riot
 | Shortcut | Action |
 | --- | --- |
 | `/` or `Ctrl+K` | Find a champion (arrows and `Enter` to choose) |
-| `Ctrl+1` to `Ctrl+4` | Builds, Tier list, Roulette, Champ select |
+| `Ctrl+1` to `Ctrl+5` | Home, Builds, Tier list, Roulette, Champ select |
 | `Esc` | Close a dialog or menu |
 
 ## Quick Start
@@ -45,12 +46,7 @@ Writes a per-user installer and a portable zip to `target/bundle`. They are unsi
 
 ### Coachless Pro
 
-Matchup stats, skill orders and combined patches need your own Coachless Pro session. Add it with the key button in the titlebar, where it stays in memory until you close the app, or set it once in the environment or a local `.env` file:
-
-```env
-COACHLESS_COOKIE=...
-COACHLESS_AUTH_HEADER=...
-```
+Matchup stats, skill orders and combined patches need your own Coachless Pro plan. Choose **Sign in** in the titlebar and use your Coachless email and password. The password goes only to Coachless and is never saved. With **Keep me signed in**, a sign-in token is kept in Windows Credential Manager until you sign out; without it, closing the app signs you out.
 
 ### Headless PNG Verification (`--scene`)
 
@@ -71,13 +67,15 @@ cargo run -- --snap live.png --realtime --at 6 --size 1280x820 --scale 2
 - `src/main.rs`: entry point and keyboard shortcuts
 - `src/shell.rs`: tray, single instance, installer hooks
 - `src/coachless.rs`: domain types and champion lookup
+- `src/account.rs`: Coachless sign-in and token refresh
+- `src/recent.rs`: recently opened champions
 - `src/api.rs`: Coachless.gg and Data Dragon client
 - `src/lcu.rs`: League client (draft state, rune and spell import)
 - `src/assets.rs`: Riot image cache, champion tint, vector icons
 - `src/scenes.rs`, `src/fixtures/`: recorded data for snapshots and tests
 - `src/ui/mod.rs`: state, actions, background workers
 - `src/ui/theme.rs`, `parts.rs`, `chrome.rs`: design system, artwork, titlebar and menus
-- `src/ui/builds.rs`, `compare.rs`, `tierlist.rs`, `roulette.rs`, `lcu_view.rs`, `picker.rs`, `settings.rs`: screens
+- `src/ui/home.rs`, `builds.rs`, `compare.rs`, `tierlist.rs`, `roulette.rs`, `lcu_view.rs`, `picker.rs`, `account.rs`: screens
 
 ## License
 
