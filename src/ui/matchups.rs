@@ -3,17 +3,22 @@
 //! Pairings are kept per champion, role, rank and patch, and looked up by exactly those on every
 //! frame, so rows can never appear under a champion or filter they don't belong to.
 
+use std::f32::consts::PI;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::tok::TextStyle;
-use rune::{Color, El, Latest, TextEdit, Tx, Waker, col, el, row, text, text_input};
+use rune::{Align, Color, El, Latest, SurfaceFit, TextEdit, Tx, Waker, col, el, row, text, text_input};
 
 use super::chrome::{TITLEBAR_H, unlock_button};
+use super::explore::{cell, figure, first_label, label, labels, named, search_box, table_row};
 use super::parts::Ctx;
-use super::theme::{Palette, button, empty_state, games, heading, notice, palette, panel, pressable, ty};
+use super::theme::{
+    CONTROL_H, Palette, STEP, button, empty_state, games, games_stat, notice, palette, pressable, sort_mark, stacked,
+    sticky_labels, table_body, ty, winrate_color, winrate_signal,
+};
 use super::{Section, State, Tab, open_build_for, request_meta, set_matchup, set_section};
-use crate::assets::{icons, role_icon_el, ui_icon_el};
+use crate::assets::{icons, ready_pixels, role_icon_el, ui_icon_el};
+use crate::cache::{ANSWERS, Edition};
 use crate::coachless::{DDragonData, PatchScope, RankBracket, Role, normalize_name};
 use crate::pairings::{Pairing, Pairings, fetch_pairings, parse_pairings};
 use crate::scenes;
@@ -27,19 +32,24 @@ const NOISE: f64 = 0.5;
 /// Champion, role, rank and patch combinations kept in memory.
 const MAX_BOARDS: usize = 32;
 
-const TOP_CARDS: usize = 3;
 const TOP_ROWS: usize = 5;
-const CARD_GAP: f32 = 10.0;
-const SIDE_GAP: f32 = 28.0;
+const CARD_GAP: f32 = 12.0;
+const ROW_H: f32 = 52.0;
+/// The first row of a card, which has art behind it.
+const FIRST_H: f32 = 72.0;
+const PAD: f32 = 16.0;
 
-const ROW_H: f32 = 50.0;
-const ROLE_W: f32 = 110.0;
-const RATE_W: f32 = 84.0;
-const DIFF_W: f32 = 96.0;
-const BAR_W: f32 = 136.0;
-const GAMES_W: f32 = 88.0;
-/// Differences this large fill the bar.
-const BAR_RANGE: f64 = 6.0;
+// Columns of the two matchup cards...
+const RANK_W: f32 = 26.0;
+const RATE_W: f32 = 70.0;
+const DIFF_W: f32 = 80.0;
+const GAMES_W: f32 = 62.0;
+// ...of the four teammate cards...
+const MATE_RANK_W: f32 = 20.0;
+const MATE_RATE_W: f32 = 56.0;
+// ...and of the full table.
+const ROLE_W: f32 = 120.0;
+const TABLE_NUMBER_W: f32 = 116.0;
 
 /// Everything the numbers depend on.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -96,10 +106,10 @@ enum Line {
 
 #[derive(Default)]
 pub struct Matchups {
-    worker: Latest<(Key, Result<Arc<Board>, String>)>,
+    worker: Latest<(Key, Edition, Result<Arc<Board>, String>)>,
     pending: Option<Key>,
-    /// Oldest first.
-    boards: Vec<(Key, Arc<Board>)>,
+    /// Oldest first, with the edition each was asked for in.
+    boards: Vec<(Key, Arc<Board>, Edition)>,
     error: Option<(Key, String)>,
     /// The champion and role the table below was opened for.
     shown: Option<(i64, Role)>,
@@ -116,8 +126,12 @@ impl Matchups {
         self.worker.set_waker(waker.clone());
     }
 
+    pub fn loading(&self) -> bool {
+        self.worker.is_pending()
+    }
+
     fn board(&self, key: Key) -> Option<&Arc<Board>> {
-        self.boards.iter().find(|(k, _)| *k == key).map(|(_, b)| b)
+        self.boards.iter().find(|b| b.0 == key).map(|b| &b.1)
     }
 
     fn set_table(&mut self, table: Option<List>) {
@@ -202,7 +216,7 @@ fn minimum_games(total: i64) -> i64 {
 /// What the page is asking for right now.
 fn wanted(s: &State) -> Option<Key> {
     let (champion, _) = s.dd.as_ref()?.resolve_champion(&s.champ_name)?;
-    // Combining patches needs Pro. Asking for one patch keeps the numbers and their label honest.
+    // Combining patches needs Premium. Asking for one patch keeps the numbers and their label honest.
     let extra = if s.account.has_pro() { s.scope.extra } else { 0 };
     Some(Key { champion, role: s.role, rank: s.rank, scope: PatchScope { extra, ..s.scope } })
 }
@@ -222,16 +236,25 @@ pub fn open(s: &mut State) {
         m.shown = champion;
         m.set_table(None);
     }
-    if m.board(key).is_some() || (m.pending == Some(key) && m.worker.is_busy()) {
+    let edition = ANSWERS.edition();
+    let current = m.boards.iter().any(|b| b.0 == key && b.2 == edition);
+    if current || (m.pending == Some(key) && m.worker.is_busy()) {
         return;
     }
     m.error = None;
     m.pending = Some(key);
-    m.worker.request((dd, key, auth), |(dd, key, auth)| {
+    m.worker.request((dd, key, auth), move |(dd, key, auth)| {
         let board = fetch_pairings(&dd, key.champion, key.role, key.rank, key.scope, &auth)
             .map(|p| Arc::new(Board::new(&dd, &p)));
-        (key, board)
+        (key, edition, board)
     });
+}
+
+/// The list of patches changed, and boards are kept by their patch's place in it.
+pub fn forget(s: &mut State) {
+    s.matchups.worker.cancel();
+    s.matchups.pending = None;
+    s.matchups.boards.clear();
 }
 
 /// Rank, patch or account changed. Boards are kept by rank and patch, so they stay right.
@@ -242,20 +265,28 @@ pub fn filters_changed(s: &mut State) {
 /// Takes finished background work. True when something changed on screen.
 pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
     let m = &mut s.matchups;
-    let Some((key, result)) = m.worker.take() else {
-        return false;
-    };
-    m.pending = None;
-    match result {
-        Ok(board) => {
-            if m.boards.len() >= MAX_BOARDS {
-                m.boards.remove(0);
+    let landed = m.worker.take();
+    let changed = landed.is_some();
+    if let Some((key, edition, result)) = landed {
+        m.pending = None;
+        let shown = m.boards.iter().position(|b| b.0 == key);
+        match (result, shown) {
+            (Ok(board), shown) => {
+                if let Some(old) = shown.or((m.boards.len() >= MAX_BOARDS).then_some(0)) {
+                    m.boards.remove(old);
+                }
+                m.boards.push((key, board, edition));
             }
-            m.boards.push((key, board));
+            // Without newer numbers, the ones on screen are still the best there are.
+            (Err(_), Some(old)) => m.boards[old].2 = edition,
+            (Err(e), None) => m.error = Some((key, e)),
         }
-        Err(e) => m.error = Some((key, e)),
     }
-    true
+    let on_screen = s.tab == Tab::Builds && s.section == Section::Matchups;
+    if on_screen && wanted(s).is_some_and(|key| s.matchups.board(key).is_some()) {
+        open(s);
+    }
+    changed
 }
 
 /// Swaps between the best and worst, and one full table.
@@ -329,7 +360,7 @@ pub fn view(c: &Ctx) -> El {
         return body.child(empty_state("Couldn't load matchups", error, Some(retry), p));
     }
     let Some(board) = key.and_then(|k| m.board(k)) else {
-        return body.child(empty_state("Loading matchups", "Fetching win rates against and alongside every champion.", None, p));
+        return body.child(c.loading("Loading matchups", "Fetching win rates against and alongside every champion."));
     };
     if board.lanes.is_empty() {
         let message = format!(
@@ -341,7 +372,7 @@ pub fn view(c: &Ctx) -> El {
     }
 
     let body = body.children((s.scope.extra > 0 && !s.account.has_pro()).then(|| {
-        let message = "Combining patches needs Coachless Pro. These numbers cover one patch.";
+        let message = "Combining patches needs Coachless Premium. These numbers cover one patch.";
         notice(message, Some(unlock_button(c, "matchups-unlock")), p)
     }));
     match m.table {
@@ -350,206 +381,220 @@ pub fn view(c: &Ctx) -> El {
     }
 }
 
-/// The threshold in plain words.
-fn rule(c: &Ctx, board: &Board, who: &str) -> String {
-    let need = format!("{who} needs {} games to be ranked", games(board.minimum));
-    if board.minimum > MIN_GAMES {
-        format!("{need}, 1 in every {RANKED_ONE_IN} {} plays here.", c.s.champ_name)
-    } else {
-        format!("{need}, so a few lucky wins don't count.")
+fn section_head(title: &str, detail: &str, p: &Palette) -> El {
+    col()
+        .min_w(0.0)
+        .shrink()
+        .gap(6.0)
+        .child(text(title).font(ty::SECTION).color(p.text))
+        .child(text(detail).font(ty::BODY).color(p.muted).wrap())
+}
+
+fn lane_name(role: Role) -> &'static str {
+    match role {
+        Role::Top => "Top lane",
+        Role::Mid => "Mid lane",
+        Role::Bot => "Bot lane",
+        _ => role.label(),
     }
 }
 
-fn section_head(title: &str, detail: &str, actions: El, p: &Palette) -> El {
-    row()
-        .w_full()
-        .items_end()
-        .justify_between()
-        .gap(24.0)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(heading(title, p))
-                .child(text(detail).font(ty::BODY).color(p.muted).wrap()),
-        )
-        .child(actions.shrink_by(0.0))
-}
-
+/// Opens every pairing in one table.
 fn show_all(list: List, count: usize, p: &Palette) -> El {
-    let key = match list {
-        List::Lanes => "all-lanes",
-        List::Teammates => "all-teammates",
+    let (key, what) = match list {
+        List::Lanes => ("all-lanes", "matchups"),
+        List::Teammates => ("all-teammates", "synergies"),
     };
-    button(key, None, &format!("Show all {count}"), p, move |s: &mut State, tx: &mut Tx| {
+    button(key, None, &format!("All {count} {what}"), p, move |s: &mut State, tx: &mut Tx| {
         show_table(s, tx, Some(list));
     })
+    .w_full()
+    .fill(p.panel)
+    .border(1.0, p.line)
 }
 
 fn lanes(c: &Ctx, board: &Board) -> El {
     let p = &c.p;
     let detail = format!(
-        "Against other {} champions, compared with {}'s {:.1}% average. {}",
-        c.s.role.label().to_lowercase(),
+        "{}'s win rate against other {} champions, compared with a {:.1}% average.",
         c.s.champ_name,
+        lane_name(c.s.role).to_lowercase(),
         board.average,
-        rule(c, board, "An opponent"),
     );
     col()
         .key("lanes")
         .w_full()
         .gap(18.0)
-        .child(section_head("Lane matchups", &detail, show_all(List::Lanes, board.lanes.len(), p), p))
+        .child(section_head("Matchups", &detail, p))
         .child(
-            el().w_full()
-                .equal_columns(2)
-                .gap(SIDE_GAP)
-                .items_start()
-                .child(side(c, "Hardest", &board.hardest()))
-                .child(side(c, "Easiest", &board.easiest())),
+            col()
+                .w_full()
+                .gap(CARD_GAP)
+                .child(
+                    el().w_full()
+                        .equal_columns(2)
+                        .gap(CARD_GAP)
+                        .items_start()
+                        .child(lane_card(c, true, &board.easiest(), board.minimum))
+                        .child(lane_card(c, false, &board.hardest(), board.minimum)),
+                )
+                .child(show_all(List::Lanes, board.lanes.len(), p)),
         )
 }
 
-/// The three that matter most as artwork, then the runners-up as rows.
-fn side(c: &Ctx, title: &str, rows: &[&Row]) -> El {
+/// The opponents a champion does best or worst against.
+fn lane_card(c: &Ctx, wins: bool, rows: &[&Row], minimum: i64) -> El {
     let p = &c.p;
-    let out = col()
-        .key(title)
+    let mark = ui_icon_el(&icons::CARET_DOWN, 10.0, if wins { p.good } else { p.bad });
+    let (title, mark) = if wins { ("Wins most against", mark.rotate(PI)) } else { ("Loses most against", mark) };
+    let head = labels()
+        .child(row().w(RANK_W).shrink_by(0.0).child(mark))
+        .child(first_label(c, title))
+        .child(label(c, RATE_W, "Win rate"))
+        .child(label(c, DIFF_W, "vs average"))
+        .child(label(c, GAMES_W, "Games"));
+    let entries = rows.iter().enumerate().map(|(i, r)| {
+        let first = i == 0;
+        entry(c, List::Lanes, i, r, rows.len())
+            .child(
+                row().grow(1.0).shrink().min_w(0.0).pr(8.0).child(
+                    text(&r.name)
+                        .font(if first { ty::HEADING } else { ty::BODY_STRONG })
+                        .color(p.text)
+                        .truncate()
+                        .help_when_truncated(&r.name)
+                        .shrink(),
+                ),
+            )
+            .child(cell(RATE_W, rate(r, first, p)))
+            .child(cell(DIFF_W, figure(points(r.diff), diff_color(r.diff, p))))
+            .child(cell(GAMES_W, figure(games(r.games), p.muted)))
+    });
+    card(title, head, p).children(entries).children(rows.is_empty().then(|| too_few(c, "matchups", minimum)))
+}
+
+/// A short table, with quieter lines than the long ones have.
+fn card(key: &str, head: El, p: &Palette) -> El {
+    col()
+        .key(key)
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
-        .child(text(title).font(ty::LABEL_STRONG).color(p.muted));
-    if rows.is_empty() {
-        return out.child(text("Not enough games to say.").font(ty::BODY).color(p.faint));
-    }
-    let side_w = (c.content_w() - SIDE_GAP) / 2.0;
-    let w = (side_w - CARD_GAP * (TOP_CARDS - 1) as f32) / TOP_CARDS as f32;
-    let h = (w * 1.3).min(if c.h < 760.0 { 190.0 } else { 250.0 });
-    let (cards, rest) = rows.split_at(rows.len().min(TOP_CARDS));
-    out.child(row().gap(CARD_GAP).children(cards.iter().map(|r| card(c, r, w, h))))
-        .children((!rest.is_empty()).then(|| {
-            col().w_full().children(rest.iter().map(|r| entry(c, List::Lanes, r)))
-        }))
-}
-
-fn card(c: &Ctx, r: &Row, w: f32, h: f32) -> El {
-    let p = &c.p;
-    let label = col()
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .px(12.0)
-        .pt(48.0)
-        .pb(12.0)
-        .gap(3.0)
-        .gradient(p.bg.alpha(0.0), p.bg.alpha(0.93))
-        .child(text(&r.name).font(ty::HEADING).color(p.text).truncate().help_when_truncated(&r.name))
-        .child(
-            row()
-                .w_full()
-                .items_baseline()
-                .justify_between()
-                .child(text(format!("{:.1}%", r.winrate)).font(ty::NUM).color(p.text))
-                .child(text(points(r.diff)).font(ty::NUM).color(diff_color(r.diff, p))),
-        )
-        .child(text(format!("{} games", games(r.games))).font(ty::NUM_SMALL).color(p.muted));
-    let art = c
-        .loading_art(&r.key, "", w, h, 18.0)
-        .key(format!("card-{}", r.key))
-        .child(label);
-    pressable(art, p, choose(List::Lanes, r))
-        .press_scale(0.985)
-        .hover_brightness(1.1)
-        .label(describe(List::Lanes, r))
+        .radius(18.0)
+        .clip_rounded(18.0)
+        .fill(p.panel)
+        .border(1.0, p.line)
+        .child(head.border_sides([0.0, 0.0, 1.0, 0.0], p.line))
 }
 
 fn teammates(c: &Ctx, board: &Board) -> El {
     let p = &c.p;
-    let detail = format!(
-        "{}'s win rate with each teammate. {}",
-        c.s.champ_name,
-        rule(c, board, "A teammate"),
-    );
+    let detail = format!("{}'s win rate with each teammate, by role.", c.s.champ_name);
     let roles = Role::ALL_PLAYABLE.into_iter().filter(|&r| r != c.s.role);
-    col()
-        .key("teammates")
-        .w_full()
-        .gap(18.0)
-        .child(section_head(
-            "Best teammates",
-            &detail,
-            show_all(List::Teammates, board.teammates.len(), p),
-            p,
-        ))
-        .child(
-            el().w_full()
-                .equal_columns(4)
-                .gap(14.0)
-                .children(roles.map(|role| role_panel(c, role, &board.best_teammates(role)))),
-        )
-}
-
-fn role_panel(c: &Ctx, role: Role, rows: &[&Row]) -> El {
-    let p = &c.p;
-    let out = panel(p)
-        .key(format!("with-{}", role.label()))
-        .min_w(0.0)
-        .px(8.0)
-        .py(14.0)
-        .gap(8.0)
-        .child(
-            row()
-                .px(8.0)
-                .gap(7.0)
-                .items_center()
-                .child(role_icon_el(role, 14.0, p.faint))
-                .child(text(role.label()).font(ty::LABEL_STRONG).color(p.muted)),
-        );
-    if rows.is_empty() {
-        return out.child(
-            el().w_full()
-                .px(8.0)
-                .child(text("Not enough games to say.").font(ty::BODY).color(p.faint).wrap()),
-        );
-    }
-    out.child(col().w_full().children(rows.iter().map(|r| entry(c, List::Teammates, r))))
-}
-
-/// A compact row whose figures stack on the right, so it fits a quarter of the page.
-fn entry(c: &Ctx, list: List, r: &Row) -> El {
-    let p = &c.p;
-    pressable(
-        row()
-            .key(format!("entry-{}", r.key))
+    col().key("teammates").w_full().gap(18.0).child(section_head("Synergies", &detail, p)).child(
+        col()
             .w_full()
-            .h(ROW_H)
-            .px(8.0)
-            .gap(10.0)
-            .items_center()
-            .radius(11.0),
-        p,
-        choose(list, r),
+            .gap(CARD_GAP)
+            .child(
+                el().w_full()
+                    .equal_columns(4)
+                    .gap(CARD_GAP)
+                    .items_start()
+                    .children(roles.map(|role| role_card(c, role, &board.best_teammates(role), board.minimum))),
+            )
+            .child(show_all(List::Teammates, board.teammates.len(), p)),
     )
-    .press_scale(1.0)
-    .label(describe(list, r))
-    .child(c.portrait(&r.key, &r.name, 34.0))
-    .child(
-        col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(1.0)
-            .child(text(&r.name).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&r.name))
-            .child(text(format!("{} games", games(r.games))).font(ty::NUM_SMALL).color(p.faint).truncate()),
+}
+
+fn role_card(c: &Ctx, role: Role, rows: &[&Row], minimum: i64) -> El {
+    let p = &c.p;
+    let head = labels()
+        .px(PAD)
+        .gap(8.0)
+        .child(role_icon_el(role, 16.0, p.muted))
+        .child(first_label(c, lane_name(role)))
+        .child(label(c, MATE_RATE_W, "Win rate"));
+    let entries = rows.iter().enumerate().map(|(i, r)| {
+        entry(c, List::Teammates, i, r, rows.len())
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .pr(6.0)
+                    .gap(1.0)
+                    .child(text(&r.name).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&r.name))
+                    .child(text(format!("{} games", games(r.games))).font(ty::NUM_TINY).color(p.faint).truncate()),
+            )
+            .child(rate(r, false, p))
+    });
+    card(&format!("with-{}", role.label()), head, p)
+        .children(entries)
+        .children(rows.is_empty().then(|| too_few(c, "teammates", minimum)))
+}
+
+/// What a card says when nothing in it can be ranked.
+fn too_few(c: &Ctx, what: &str, minimum: i64) -> El {
+    let message = format!("No {what} with {} games or more.", games(minimum));
+    row().w_full().padding(PAD).child(text(message).font(ty::BODY).color(c.p.faint).wrap().shrink())
+}
+
+/// A win rate over its signal.
+fn rate(r: &Row, large: bool, p: &Palette) -> El {
+    stacked(
+        text(format!("{:.1}%", r.winrate))
+            .font(if large { ty::FIGURE } else { ty::NUM })
+            .color(winrate_color(r.winrate, p)),
+        winrate_signal(r.winrate, STEP, p),
     )
-    .child(
-        col()
-            .items_end()
-            .shrink_by(0.0)
-            .gap(1.0)
-            .child(text(format!("{:.1}%", r.winrate)).font(ty::NUM).color(p.text))
-            .child(text(points(r.diff)).font(ty::NUM_SMALL).color(diff_color(r.diff, p))),
-    )
+}
+
+/// The start of a card's row: its place and the champion's face. The first of `count` is taller,
+/// with the champion's splash behind it.
+fn entry(c: &Ctx, list: List, i: usize, r: &Row, count: usize) -> El {
+    let p = &c.p;
+    let first = i == 0;
+    let teammate = list == List::Teammates;
+    let (h, art) = match (first, teammate) {
+        (true, false) => (FIRST_H, 44.0),
+        (true, true) => (FIRST_H, 34.0),
+        (false, false) => (ROW_H, 34.0),
+        (false, true) => (ROW_H, 30.0),
+    };
+    let place = text((i + 1).to_string()).font(ty::NUM_SMALL).color(if first { p.text } else { p.faint });
+    let line = if i + 1 == count { 0.0 } else { 1.0 };
+    let body = row()
+        .key(format!("entry-{}", r.key))
+        .w_full()
+        .h(h)
+        .px(PAD)
+        .items_center()
+        .border_sides([0.0, 0.0, line, 0.0], p.line);
+    pressable(body, p, choose(list, r))
+        .press_scale(1.0)
+        .focus_ring(1.0, -1.0, p.good)
+        .label(describe(list, r))
+        .children(first.then(|| backdrop(c, &r.key, teammate)))
+        .child(row().w(if teammate { MATE_RANK_W } else { RANK_W }).shrink_by(0.0).child(place))
+        .child(el().shrink_by(0.0).pr(if teammate { 8.0 } else { 12.0 }).child(c.portrait(&r.key, &r.name, art)))
+}
+
+/// Splash art behind the first row of a card, fading in from where the name ends. A row with more
+/// numbers has it fade out again before them.
+fn backdrop(c: &Ctx, key: &str, to_edge: bool) -> El {
+    // The row's own width, less what the borders take.
+    let columns = if to_edge { 4.0 } else { 2.0 };
+    let w = (c.content_w() - CARD_GAP * (columns - 1.0)) / columns - 2.0;
+    let numbers = RATE_W + DIFF_W + GAMES_W + PAD - 20.0;
+    let art = if to_edge {
+        el().pin(Some(w * 0.3), Some(0.0), Some(0.0), Some(0.0)).mask_fade_x(0.7, 0.0).opacity(0.55)
+    } else {
+        el().pin(Some(w * 0.24), Some(0.0), Some(numbers), Some(0.0)).mask_fade_x(0.5, 0.3).opacity(0.75)
+    };
+    let art = match ready_pixels(&c.s.assets.champion_centered_splash(key)) {
+        Some(px) => art.pixels_fit(px, SurfaceFit::Fill).surface_anchor(Align::Center, Align::Start),
+        None => art,
+    };
+    art.inert()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -587,8 +632,8 @@ fn table(c: &Ctx, board: &Arc<Board>, list: List) -> El {
     let (s, p) = (c.s, &c.p);
     let m = &s.matchups;
     let title = match list {
-        List::Lanes => "All lane matchups",
-        List::Teammates => "All teammates",
+        List::Lanes => "All matchups",
+        List::Teammates => "All synergies",
     };
     let detail = format!("Compared with {}'s {:.1}% average.", s.champ_name, board.average);
     let roles: Vec<Role> = Role::ALL_WITH_ANY.into_iter().filter(|&r| r != s.role).collect();
@@ -597,29 +642,27 @@ fn table(c: &Ctx, board: &Arc<Board>, list: List) -> El {
             s.matchups.teammate_role = Some(r);
         })
     });
-    let search = row()
-        .h(36.0)
-        .w(180.0)
-        .px(11.0)
-        .gap(8.0)
-        .items_center()
-        .radius(11.0)
-        .fill(Color::srgba(0xFFFFFF0D))
-        .child(ui_icon_el(&icons::SEARCH, 14.0, p.faint))
-        .child(
-            text_input(&m.search, ty::LABEL)
-                .key("matchups-search")
-                .label("Find a champion in this table")
-                .placeholder("Find a champion", p.faint)
-                .color(p.text)
-                .grow(1.0)
-                .shrink()
-                .on_edit(|s: &mut State| &mut s.matchups.search),
-        );
+    let search = search_box(
+        190.0,
+        text_input(&m.search, ty::LABEL)
+            .key("matchups-search")
+            .label("Find a champion in this table")
+            .placeholder("Find a champion", p.faint)
+            .on_edit(|s: &mut State| &mut s.matchups.search),
+        p,
+    );
     let less = button("matchups-less", None, "Show less", p, |s: &mut State, tx: &mut Tx| {
         show_table(s, tx, None);
-    });
-    let actions = row().items_center().gap(10.0).children(role_control).child(search).child(less);
+    })
+    .h(CONTROL_H);
+    let head = row()
+        .w_full()
+        .items_end()
+        .gap(8.0)
+        .child(section_head(title, &detail, p).grow(1.0))
+        .children(role_control)
+        .child(search.shrink_by(0.0))
+        .child(less);
 
     let lines: Rc<[Line]> = lines(board, list, m).into();
     let body = if lines.is_empty() {
@@ -643,7 +686,7 @@ fn table(c: &Ctx, board: &Arc<Board>, list: List) -> El {
             move |s: &State, i| match lines[i] {
                 Line::Row(at) => {
                     let r = &board.rows(list)[at];
-                    table_row(s, list, r, board.ranked(r))
+                    pairing_row(s, list, r, board.ranked(r), i + 1 == count)
                 }
                 Line::TooFewGames => too_few_games(board.minimum),
             },
@@ -652,122 +695,79 @@ fn table(c: &Ctx, board: &Arc<Board>, list: List) -> El {
     col()
         .key("matchups-table")
         .w_full()
-        .gap(14.0)
-        .child(section_head(title, &detail, actions, p))
-        .child(col().w_full().child(table_head(m, list, p)).child(body))
+        .gap(16.0)
+        .child(head)
+        .child(col().w_full().child(sticky_labels(headings(c, list), p)).child(table_body(p).child(body)))
 }
 
-fn table_head(m: &Matchups, list: List, p: &Palette) -> El {
+fn headings(c: &Ctx, list: List) -> El {
+    let (m, p) = (&c.s.matchups, &c.p);
     let sort = |by: SortBy, label: &str| {
         let on = m.sort == by;
-        let title = text(label)
-            .font(if on { ty::LABEL_STRONG } else { ty::LABEL })
-            .color(if on { p.text } else { p.muted });
-        let arrow = on.then(|| {
-            let turn = if m.descending { 0.0 } else { std::f32::consts::PI };
-            ui_icon_el(&icons::CHEVRON_DOWN, 11.0, p.text).rotate(turn)
-        });
+        let title = text(label).font(ty::SMALL).color(if on { p.text } else { p.muted });
+        let mark = on.then(|| sort_mark(p).rotate(if m.descending { 0.0 } else { PI }));
         let head = pressable(
-            row().key(format!("sort-{label}")).h(28.0).px(6.0).gap(4.0).items_center().radius(7.0),
+            row().key(format!("sort-{label}")).h(28.0).px(6.0).gap(4.0).items_center().radius(8.0),
             p,
             move |s: &mut State| s.matchups.sort_by(by),
         )
+        .checked(on)
         .label(format!("Sort by {}", label.to_lowercase()));
-        // The arrow goes on the side away from the edge the column is aligned to.
+        // The mark goes on the side away from the edge the column is aligned to. The button's
+        // padding hangs outside, so the label lines up with what is under it.
         if by == SortBy::Champion {
-            head.child(title).children(arrow)
+            head.child(title).children(mark).ml(-6.0)
         } else {
-            head.children(arrow).child(title)
+            head.children(mark).child(title).mr(-6.0)
         }
     };
-    row()
-        .w_full()
-        .h(36.0)
-        .px(14.0)
-        .items_center()
-        // Pulled left by the button's own padding, so its label sits over the portraits.
-        .child(row().grow(1.0).child(sort(SortBy::Champion, "Champion").offset(-6.0, 0.0)))
+    labels()
+        .child(row().grow(1.0).child(sort(SortBy::Champion, "Champion")))
         .children((list == List::Teammates).then(|| {
-            el().w(ROLE_W).child(text("Role").font(ty::LABEL).color(p.muted))
+            el().w(ROLE_W).shrink_by(0.0).child(text("Role").font(ty::SMALL).color(p.muted))
         }))
-        .child(row().w(RATE_W).justify_end().child(sort(SortBy::Winrate, "Win rate")))
-        .child(
-            row()
-                .w(DIFF_W)
-                .pr(6.0)
-                .justify_end()
-                .child(text("vs average").font(ty::LABEL).color(p.muted)),
-        )
-        .child(el().w(BAR_W))
-        .child(row().w(GAMES_W).justify_end().child(sort(SortBy::Games, "Games")))
+        .child(cell(TABLE_NUMBER_W, sort(SortBy::Winrate, "Win rate")))
+        .child(label(c, TABLE_NUMBER_W, "vs average"))
+        .child(cell(TABLE_NUMBER_W, sort(SortBy::Games, "Games")))
 }
 
-fn table_row(s: &State, list: List, r: &Row, ranked: bool) -> El {
-    let p = palette(None);
-    let c = Ctx { s, p, w: 0.0, h: 0.0 };
-    let figure = |w: f32, value: String, font: TextStyle, color: Color| {
-        row().w(w).pr(6.0).justify_end().child(text(value).font(font).color(color))
-    };
+fn pairing_row(s: &State, list: List, r: &Row, ranked: bool, last: bool) -> El {
+    let p = palette();
+    let c = Ctx::new(s, 0.0, 0.0);
     // A handful of games says nothing, so it isn't coloured as if it did.
-    let (strong, diff) = if ranked { (p.text, diff_color(r.diff, &p)) } else { (p.faint, p.faint) };
-    pressable(
-        row().w_full().h(ROW_H).px(14.0).items_center().radius(12.0),
-        &p,
-        choose(list, r),
-    )
-    .press_scale(1.0)
-    .label(describe(list, r))
-    .child(
-        row()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(12.0)
-            .items_center()
-            .child(c.portrait(&r.key, &r.name, 34.0).opacity(if ranked { 1.0 } else { 0.6 }))
-            .child(
-                text(&r.name)
-                    .font(ty::BODY_STRONG)
-                    .color(if ranked { p.text } else { p.muted })
-                    .truncate()
-                    .shrink()
-                    .help_when_truncated(&r.name),
-            ),
-    )
-    .children((list == List::Teammates).then(|| {
-        row()
-            .w(ROLE_W)
-            .gap(7.0)
-            .items_center()
-            .child(role_icon_el(r.role, 14.0, p.faint))
-            .child(text(r.role.label()).font(ty::LABEL).color(p.muted))
-    }))
-    .child(figure(RATE_W, format!("{:.1}%", r.winrate), ty::NUM, strong))
-    .child(figure(DIFF_W, points(r.diff), ty::NUM, diff))
-    .child(row().w(BAR_W).justify_end().children(ranked.then(|| bar(r.diff, &p))))
-    .child(figure(GAMES_W, games(r.games), ty::NUM_SMALL, p.muted))
+    let (won, diff) = if ranked {
+        (rate(r, false, &p), diff_color(r.diff, &p))
+    } else {
+        (figure(format!("{:.1}%", r.winrate), p.faint), p.faint)
+    };
+    pressable(table_row(ROW_H, last, &p), &p, choose(list, r))
+        .press_scale(1.0)
+        .focus_ring(1.0, -1.0, p.good)
+        .label(describe(list, r))
+        .child(
+            named(&c, c.portrait(&r.key, &r.name, 36.0), &r.name).opacity(if ranked { 1.0 } else { 0.6 }),
+        )
+        .children((list == List::Teammates).then(|| {
+            row()
+                .w(ROLE_W)
+                .shrink_by(0.0)
+                .gap(8.0)
+                .items_center()
+                .child(role_icon_el(r.role, 15.0, p.faint))
+                .child(text(r.role.label()).font(ty::LABEL).color(p.muted))
+        }))
+        .child(cell(TABLE_NUMBER_W, won))
+        .child(cell(TABLE_NUMBER_W, figure(points(r.diff), diff)))
+        .child(cell(TABLE_NUMBER_W, games_stat(r.games, &p)))
 }
 
 fn too_few_games(minimum: i64) -> El {
-    let p = palette(None);
-    row().w_full().h(ROW_H).px(14.0).pb(8.0).items_end().child(
+    let p = palette();
+    table_row(ROW_H, false, &p).child(
         text(format!("Fewer than {} games, too few to trust", games(minimum)))
             .font(ty::LABEL_STRONG)
             .color(p.muted),
     )
-}
-
-/// Grows right from the champion's average when winning more, left when winning less.
-fn bar(diff: f64, p: &Palette) -> El {
-    const HALF: f32 = 52.0;
-    let share = (diff / BAR_RANGE).clamp(-1.0, 1.0) as f32;
-    let len = (HALF * share.abs()).max(2.0);
-    let x = if share >= 0.0 { HALF } else { HALF - len };
-    el().size(HALF * 2.0, 6.0)
-        .radius(3.0)
-        .fill(Color::srgba(0xFFFFFF0B))
-        .child(el().absolute(x, 0.0).size(len, 6.0).radius(3.0).fill(diff_color(diff, p)))
-        .child(el().absolute(HALF - 0.5, -3.0).size(1.0, 12.0).fill(Color::srgba(0xFFFFFF40)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -785,7 +785,7 @@ pub fn scene(s: &mut State) {
     scenes::builds(s);
     s.section = Section::Matchups;
     if let (Some(key), Some(dd)) = (wanted(s), &s.dd) {
-        s.matchups.boards.push((key, Arc::new(recorded(dd))));
+        s.matchups.boards.push((key, Arc::new(recorded(dd)), Edition::default()));
     }
 }
 

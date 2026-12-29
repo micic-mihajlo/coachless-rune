@@ -18,12 +18,11 @@ use rune::credentials::Credentials;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{OFFLINE, client};
+use crate::api::{OFFLINE, UNREADABLE, client};
 use crate::shell::INSTANCE_ID;
 
 /// Refresh this long before the access token expires, so it can't lapse mid-request.
 const EXPIRY_MARGIN: u64 = 30;
-const UNREADABLE: &str = "Coachless sent a response this version can't read.";
 
 struct Tokens {
     access: String,
@@ -213,7 +212,8 @@ pub fn sign_in(
     Ok((account, saved))
 }
 
-/// Picks up a saved sign-in. If Coachless no longer accepts it, the account comes back ended.
+/// Picks up a saved sign-in, as it was left. Its first use checks it with Coachless, which says
+/// whether the plan is still Premium and ends the account if the sign-in is no longer accepted.
 pub fn restore(api: &str, store: Credentials) -> Account {
     let Ok(Some(saved)) = store.read(INSTANCE_ID) else {
         return Account::default();
@@ -221,12 +221,9 @@ pub fn restore(api: &str, store: Credentials) -> Account {
     let Ok(refresh) = String::from_utf8(saved.secret().to_vec()) else {
         return Account::default();
     };
-    // Already expired, so the first use refreshes it and learns whether the plan is still Pro.
+    // Already expired, so the first use refreshes it.
     let tokens = Tokens { access: String::new(), refresh, expires: 0 };
-    let account = Account::new(api, saved.account(), tokens, true, Some(store));
-    // Offline is fine: the next request tries again.
-    let _ = account.bearer(None);
-    account
+    Account::new(api, saved.account(), tokens, true, Some(store))
 }
 
 #[cfg(test)]
@@ -353,6 +350,7 @@ pub mod tests {
 
         let (refuses, _) = server(|_, _, _, _| (401, json!("Invalid refresh token")));
         let account = restore(&refuses, store.clone());
+        assert_eq!(account.bearer(None), Ok(None));
         assert!(account.ended() && !account.has_pro());
         assert_eq!(saved(&store), None);
     }

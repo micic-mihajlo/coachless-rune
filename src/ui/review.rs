@@ -1,30 +1,33 @@
 //! Match history and game review: the player's recent games, then one game in detail with what went
 //! right and wrong, the graph that shows when, their items, and both teams lane by lane.
 
+use std::f32::consts::PI;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, Color, Cursor, El, GridTrack, Key, Latest, LineCap, ScrollSpec, Shape, Tx, Waker, canvas, col, el, row, text,
+    Align, Color, Cursor, El, GridTrack, Image, Key, Latest, LineCap, ScrollSpec, Shape, ShapeGradient, StrokeStyle,
+    SurfaceFit, Tx, Waker, canvas, col, el, row, text,
 };
 
-use super::chrome::{TITLEBAR_H, unlock_button};
-use super::parts::{Ctx, describe as describe_stat, ringed};
+use super::chrome::unlock_button;
+use super::parts::{Ctx, PAGE_TOP, describe as describe_stat, ringed};
 use super::theme::{
-    Palette, button, empty_state, heading, icon_button, notice, palette, panel, pressable, quiet_button, segment,
-    segments, ty, wpa, wpa_color,
+    Palette, STEP_SMALL, back_button, button, empty_state, games, games_color, games_stat, initials, list_row, notice,
+    page_head, panel, pressable, primary_button, segment, segments, stacked, table_body, table_head, tag, ty,
+    winrate_color, winrate_signal, wpa, wpa_color, wpa_signal, wpa_stat,
 };
 use super::{State, Tab, request_meta};
 use crate::account::Account;
 use crate::api::{Query, fetch_builds};
-use crate::assets::{icons, role_icon_el, ui_icon_el};
+use crate::assets::{icons, ready_pixels, role_icon_el, ui_icon_el};
 use crate::coachless::{BuildReport, Role, Stat};
 use crate::review::{
     Analysis, EventKind, Game, GameRow, ItemBook, Line, Linked, Note, Outcome, Player, QueueFilter, SlotCheck, Summary,
     Verdict, ago, check_items, clock, describe, load_analysis, load_client_game, load_client_history,
-    load_coachless_history, load_linked, percent_of, queue_name, same_riot_id, sample, short, standing, summarize,
-    takeaways, usual_cs,
+    load_coachless_history, load_linked, percent_of, queue_name, same_riot_id, sample, short, summarize, takeaways,
+    usual_cs,
 };
 
 const LINK_URL: &str = "https://coachless.gg/review";
@@ -32,7 +35,11 @@ const NOTES_SHOWN: usize = 3;
 /// Champions listed in the summary.
 const MAINS_SHOWN: usize = 3;
 const ITEM_SLOTS: usize = 7;
+/// The band that names a part of a game's page.
+const BAND_H: f32 = 60.0;
 const PLOT_H: f32 = 240.0;
+/// The graph's card and the plays beside it, under their bands.
+const STORY_H: f32 = PLOT_H + 128.0;
 
 type ClientAnswer = Result<Option<(Player, Vec<GameRow>)>, String>;
 
@@ -200,12 +207,16 @@ impl Review {
         }
     }
 
-    /// Riot ID of the player whose games are listed.
-    fn listed(&self) -> Option<&str> {
+    /// Riot ID, picture and level of the player whose games are listed.
+    fn profile(&self) -> Option<(&str, i64, i64)> {
         match &self.source {
-            Source::League(player) => Some(&player.riot_id),
-            _ => self.linked().map(|l| l.riot_id.as_str()),
+            Source::League(player) => Some((&player.riot_id, player.icon, player.level)),
+            _ => self.linked().map(|l| (l.riot_id.as_str(), l.icon, l.level)),
         }
+    }
+
+    fn listed(&self) -> Option<&str> {
+        self.profile().map(|p| p.0)
     }
 
     /// The linked account that played the open game, which is the only one that can ask about it.
@@ -399,7 +410,7 @@ fn request_build(s: &mut State) {
             Some(items) => items,
             None => Arc::new(ItemBook::load(&dd.ddragon_version)?),
         };
-        Ok((fetch_builds(&dd, &query, &auth)?, items))
+        Ok((fetch_builds(&dd, &query, &auth, true)?, items))
     });
 }
 
@@ -494,32 +505,43 @@ fn retry(p: &Palette) -> El {
     })
 }
 
+/// Art cropped to a circle or a rounded square, with initials until it loads.
+fn picture(c: &Ctx, image: Option<Image>, name: &str, size: f32, radius: f32) -> El {
+    // Riot bakes a thin dark frame into these, so they are drawn a little larger than their box.
+    const FRAME: f32 = 0.05;
+    let edge = Some(-size * FRAME);
+    let frame = el().size(size, size).shrink_by(0.0).radius(radius).clip_rounded(radius).fill(c.p.raised).label(name);
+    match ready_pixels(&image) {
+        Some(px) => frame.child(el().pin(edge, edge, edge, edge).pixels_fit(px, SurfaceFit::Fill)),
+        None => frame.center().child(text(initials(name)).font(ty::SMALL).color(c.p.faint)),
+    }
+}
+
+/// A champion in a circle, as the site shows them in matches.
+fn face(c: &Ctx, key: &str, name: &str, size: f32) -> El {
+    picture(c, c.s.assets.champion_portrait(c.s.dd_ver(), key), name, size, size / 2.0).help(name)
+}
+
 fn history(c: &Ctx) -> El {
+    const NOTICE_W: f32 = 460.0;
+    const ABOUT: &str = "Select a match to analyze it. Identify your biggest mistakes and best decisions using the \
+                         win probability graph.";
     let (s, p, r) = (c.s, &c.p, &c.s.review);
-    let who = r.listed();
-    let has_games = !r.rows().is_empty();
-    let title = col()
-        .gap(4.0)
-        .shrink()
-        .child(text("Your games").font(ty::TITLE).color(p.text))
-        .children(who.map(|w| text(w).font(ty::BODY).color(p.muted).truncate()));
-    let filter = segments(QueueFilter::OPTIONS.map(|q| {
-        segment("queue", &format!("queue-{}", q.label()), None, Some(q.label()), r.queue == q, p, move |s: &mut State| {
-            s.review.queue = q;
-        })
-    }));
-    let controls = row()
-        .items_center()
-        .gap(8.0)
-        .children(has_games.then_some(filter))
-        .children(has_games.then(|| icon_button("refresh", &icons::REFRESH, "Check for new games", p, reload)));
-    let header = row().w_full().items_end().justify_between().gap(16.0).child(title).child(controls);
+    let locked = (!r.rows().is_empty()).then(|| link_notice(c, r.linked().is_some())).flatten();
+    let head = row()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap(24.0)
+        .child(page_head("Review", ABOUT, p))
+        .children(locked.map(|n| el().w(NOTICE_W).shrink_by(0.0).child(n)));
     let body = col()
         .w_full()
-        .pt(TITLEBAR_H + 26.0)
+        .pt(PAGE_TOP)
         .pb(48.0)
         .gap(20.0)
-        .child(header)
+        .child(head)
+        .children(player_bar(c))
         .children(account_picker(c));
 
     let waiting = matches!(r.source, Source::Unknown) || matches!(r.links, Links::Loading) || r.linked().is_some();
@@ -533,22 +555,85 @@ fn history(c: &Ctx) -> El {
             empty_state("No games yet", "Finish a game and it shows up here.", Some(retry(p)), p)
         }
         Some(Ok(rows)) => {
-            let shown: Vec<&GameRow> = rows.iter().filter(|g| r.queue.matches(g.queue)).collect();
-            if shown.is_empty() {
+            let mut shown = rows.iter().filter(|g| r.queue.matches(g.queue)).peekable();
+            if shown.peek().is_none() {
                 empty_state("No games in this queue", "None of your recent games were played in it.", None, p)
             } else {
+                let now = now_ms(s);
                 col()
                     .w_full()
-                    .gap(20.0)
+                    .gap(16.0)
                     .children(summarize(rows, r.queue).map(|sum| summary(c, &sum)))
-                    .children(link_notice(c, r.linked().is_some()))
-                    .child(table(c, &shown))
+                    .child(col().w_full().gap(10.0).children(shown.map(|g| game_card(c, g, now))))
             }
         }
         None if waiting => empty_state("Loading your games", "The first time can take several seconds.", None, p),
         None => offline(c),
     };
     c.page(body.child(content))
+}
+
+/// Whose games these are, and which queue to show.
+fn player_bar(c: &Ctx) -> Option<El> {
+    const ICON: f32 = 64.0;
+    let (p, r) = (&c.p, &c.s.review);
+    let (riot_id, icon, level) = r.profile()?;
+    let (name, tag) = riot_id.split_once('#').unwrap_or((riot_id, ""));
+    let has_games = !r.rows().is_empty();
+    let image = c.s.assets.profile_icon(c.s.dd_ver(), icon);
+    let edge = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(12.0).border(1.0, p.outline);
+    let refresh = pressable(
+        row()
+            .key("refresh")
+            .h(28.0)
+            .px(10.0)
+            .gap(6.0)
+            .items_center()
+            .shrink_by(0.0)
+            .radius(12.0)
+            .fill(p.raised)
+            .border(1.0, p.outline),
+        p,
+        reload,
+    )
+    .hover_group()
+    .label("Check for new games")
+    .child(ui_icon_el(&icons::REFRESH, 13.0, p.muted).group_color(p.text))
+    .child(text("Refresh").font(ty::LABEL).color(p.muted).group_color(p.text));
+    let who = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .items_baseline()
+                .child(text(name).font(ty::SECTION).color(p.text).truncate().shrink().help_when_truncated(name))
+                .children((!tag.is_empty()).then(|| text(format!("#{tag}")).font(ty::HEADING).color(p.faint))),
+        )
+        .child(
+            row()
+                .gap(12.0)
+                .items_center()
+                .children(has_games.then_some(refresh))
+                .children((level > 0).then(|| text(format!("Level {level}")).font(ty::SMALL).color(p.muted))),
+        );
+    let filter = segments(QueueFilter::OPTIONS.map(|q| {
+        segment("queue", &format!("queue-{}", q.label()), None, Some(q.label()), r.queue == q, p, move |s: &mut State| {
+            s.review.queue = q;
+        })
+    }));
+    Some(
+        row()
+            .w_full()
+            .gap(16.0)
+            .items_center()
+            .child(picture(c, image, name, ICON, 12.0).child(edge))
+            .child(who)
+            .children(has_games.then_some(filter)),
+    )
 }
 
 /// Which linked account to show, when there is a choice and League doesn't decide it.
@@ -567,7 +652,7 @@ fn account_picker(c: &Ctx) -> Option<El> {
 }
 
 fn link_button(p: &Palette) -> El {
-    button("link-account", None, "Link account", p, |s: &mut State, tx: &mut Tx| {
+    primary_button("link-account", None, "Link account", p, |s: &mut State, tx: &mut Tx| {
         if tx.open_url(LINK_URL).is_err() {
             s.say("Couldn't open your browser.", false);
         }
@@ -579,7 +664,7 @@ fn offline(c: &Ctx) -> El {
     let again = retry(p);
     let (body, action) = if c.s.account.email().is_none() {
         (
-            "Start the League client and your recent games appear here. Signing in to Coachless adds your chance to win through each game, and the plays that moved it.",
+            "Start the League client and your recent games appear here. Premium adds your chance to win through each game, and the plays that moved it.",
             unlock_button(c, "review-sign-in"),
         )
     } else if let Links::Failed(e) = &r.links {
@@ -591,11 +676,11 @@ fn offline(c: &Ctx) -> El {
         )
     } else {
         (
-            "Start the League client and your recent games appear here. With Coachless Pro you can link your Riot account and review games without it.",
+            "Start the League client and your recent games appear here. With Premium you can link your Riot account and review games without it.",
             unlock_button(c, "review-plans"),
         )
     };
-    empty_state("League isn't open", body, Some(row().gap(8.0).child(again).child(action)), p)
+    panel(p).child(empty_state("League isn't open", body, Some(row().gap(8.0).child(again).child(action)), p))
 }
 
 /// Why win probability is missing, and how to get it. `linked` is whether the Riot account in
@@ -603,7 +688,7 @@ fn offline(c: &Ctx) -> El {
 fn link_notice(c: &Ctx, linked: bool) -> Option<El> {
     let (p, r) = (&c.p, &c.s.review);
     if c.s.account.email().is_none() {
-        let message = "Sign in to Coachless to see your chance to win through each game, and the plays that moved it.";
+        let message = "See your chance to win, and the plays that moved it.";
         return Some(notice(message, Some(unlock_button(c, "review-sign-in")), p));
     }
     match &r.links {
@@ -612,147 +697,189 @@ fn link_notice(c: &Ctx, linked: bool) -> Option<El> {
             let message = "Link this Riot account on coachless.gg to see your chance to win through each game.";
             notice(message, Some(link_button(p)), p)
         } else {
-            let message = "Win probability needs a linked Riot account, which comes with Coachless Pro.";
+            let message = "Win probability needs a linked Riot account, which comes with Premium.";
             notice(message, Some(unlock_button(c, "review-plans")), p)
         }),
         _ => None,
     }
 }
 
+/// A label over the number it names.
+fn figure(label: &str, value: String, color: Color, p: &Palette) -> El {
+    col()
+        .shrink_by(0.0)
+        .gap(5.0)
+        .child(text(label).font(ty::SMALL).color(p.faint))
+        .child(text(value).font(ty::FIGURE).color(color))
+}
+
 fn summary(c: &Ctx, sum: &Summary) -> El {
     let p = &c.p;
     let (n, wins) = (sum.form.len(), sum.wins());
+    let rate = wins as f64 * 100.0 / n as f64;
     // Oldest first, so the newest game sits at the right like the end of a line of text.
-    let form = row()
-        .gap(3.0)
-        .label("Results, oldest first")
-        .children(sum.form.iter().rev().map(|won| {
-            el().size(6.0, 18.0).radius(2.0).fill(if *won { p.good } else { p.bad.alpha(0.55) })
-        }));
-    let record = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
+    let form = row().gap(2.0).label("Results, oldest first").children(
+        sum.form.iter().rev().map(|won| el().size(5.0, 16.0).radius(1.5).fill(if *won { p.good } else { p.bad })),
+    );
+    let last = if n == 1 { "Last game".into() } else { format!("Last {n} games") };
+    let record = row()
+        .shrink_by(0.0)
+        .gap(20.0)
+        .items_end()
         .child(
-            row()
-                .items_baseline()
-                .gap(10.0)
-                .child(text(format!("{}%", percent_of(wins as i64, n as i64))).font(ty::FIGURE).color(p.text))
-                .child(text(format!("{wins} won, {} lost", n - wins)).font(ty::LABEL).color(p.muted)),
+            figure(&last, format!("{}%", percent_of(wins as i64, n as i64)), winrate_color(rate, p), p)
+                .child(winrate_signal(rate, 12.0, p)),
         )
-        .child(form)
         .child(
-            text(if n == 1 { "Your last game".into() } else { format!("Your last {n} games") })
-                .font(ty::LABEL)
-                .color(p.faint),
+            col()
+                .gap(8.0)
+                .child(text(format!("{wins} won, {} lost", n - wins)).font(ty::SMALL).color(p.muted))
+                .child(form),
         );
     let averages = sum.averages.map(|a| {
-        // Every other queue is a single kind of game, so only the mixed list needs to say.
-        let scope = (c.s.review.queue == QueueFilter::All).then(|| {
-            let scope = format!("Summoner's Rift only, {}", played(a.games));
-            text(&scope).font(ty::LABEL).color(p.faint).truncate().help_when_truncated(&scope)
+        // Other modes can't be averaged with Summoner's Rift, so a mixed list says what these cover.
+        let scope = (a.games < n).then(|| {
+            text(format!("Summoner's Rift, {}", played(a.games))).font(ty::NUM_TINY).color(p.faint).truncate()
         });
-        let rows = [
-            ("Kills and assists per death", a.kda),
-            ("Deaths per game", a.deaths),
-            ("CS per minute", a.cs_per_minute),
+        let figures = [
+            ("KDA", a.kda, "Kills and assists per death"),
+            ("Deaths", a.deaths, "Deaths per game"),
+            ("CS/min", a.cs_per_minute, "CS per minute"),
         ]
-        .map(|(label, value)| {
-            row()
-                .w_full()
-                .h(34.0)
-                .gap(12.0)
-                .items_center()
-                .justify_between()
-                .child(text(label).font(ty::LABEL).color(p.muted).truncate().shrink())
-                .child(text(format!("{value:.1}")).font(ty::NUM).color(p.text))
-        });
-        col().w_full().min_w(0.0).gap(2.0).children(rows).children(scope)
+        .map(|(label, value, help)| figure(label, format!("{value:.1}"), p.text, p).min_w(46.0).help(help));
+        // As tall as the record beside it, whose number has a signal under it.
+        col().shrink_by(0.0).min_h(54.0).gap(3.0).child(row().gap(28.0).children(figures)).children(scope)
     });
-    let mains = col().w_full().min_w(0.0).gap(2.0).children(sum.champions.iter().take(MAINS_SHOWN).map(|m| {
+    let mains = row().shrink_by(0.0).gap(20.0).children(sum.champions.iter().take(MAINS_SHOWN).map(|m| {
         let (name, key) = champion(c.s, m.champion);
+        let rate = m.wins as f64 * 100.0 / m.games as f64;
         row()
-            .w_full()
-            .h(34.0)
             .gap(10.0)
             .items_center()
-            .child(c.portrait(&key, &name, 26.0))
-            .child(text(&name).font(ty::LABEL_STRONG).color(p.text).truncate().grow(1.0).shrink())
-            .child(text(played(m.games)).font(ty::NUM_SMALL).color(p.faint))
+            .child(c.portrait(&key, &name, 38.0).help(&name))
             .child(
-                row()
-                    .w(40.0)
-                    .justify_end()
+                col()
+                    .min_w(52.0)
+                    .gap(3.0)
                     .child(
-                        text(format!("{}%", percent_of(m.wins as i64, m.games as i64))).font(ty::NUM).color(p.text),
-                    ),
+                        text(format!("{}%", percent_of(m.wins as i64, m.games as i64)))
+                            .font(ty::NUM)
+                            .color(winrate_color(rate, p)),
+                    )
+                    .child(text(played(m.games)).font(ty::NUM_TINY).color(p.faint)),
             )
     }));
-    panel(p).child(
-        el().w_full()
-            .equal_columns(if averages.is_some() { 3 } else { 2 })
-            .gap(if c.compact() { 32.0 } else { 56.0 })
-            .items_center()
-            .child(record)
-            .children(averages)
-            .child(mains),
-    )
+    let rule = || el().size(1.0, 44.0).shrink_by(0.0).fill(p.line);
+    panel(p)
+        .py(13.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(record)
+                .child(rule())
+                .children(averages.map(|a| [a, rule()]).into_iter().flatten())
+                .child(mains),
+        )
 }
 
 fn played(n: usize) -> String {
     if n == 1 { "1 game".into() } else { format!("{n} games") }
 }
 
-const GAP: f32 = 14.0;
-const OUTCOME_W: f32 = 58.0;
-const SCORE_W: f32 = 92.0;
-const CS_W: f32 = 64.0;
-const ITEM: f32 = 24.0;
-const ITEMS_W: f32 = ITEM * ITEM_SLOTS as f32 + 3.0 * (ITEM_SLOTS - 1) as f32;
-const QUEUE_W: f32 = 98.0;
-const AGO_W: f32 = 92.0;
-
-fn table(c: &Ctx, rows: &[&GameRow]) -> El {
-    let p = &c.p;
-    let now = now_ms(c.s);
-    let right = |w: f32, label: &str| {
-        row().w(w).justify_end().child(text(label).font(ty::LABEL).color(p.muted))
-    };
-    let left = |w: f32, label: &str| el().w(w).child(text(label).font(ty::LABEL).color(p.muted));
-    let head = row()
-        .w_full()
-        .h(30.0)
-        .px(12.0)
-        .gap(GAP)
-        .items_center()
-        .child(el().grow(1.0).child(text("Champion").font(ty::LABEL).color(p.muted)))
-        .child(left(OUTCOME_W, "Result"))
-        .child(right(SCORE_W, "K / D / A"))
-        .child(right(CS_W, "CS / min"))
-        .child(left(ITEMS_W, "Items"))
-        .child(left(QUEUE_W, "Queue"))
-        .child(right(AGO_W, "Played"));
-    col().w_full().child(head).children(rows.iter().map(|g| game_row(c, g, now)))
-}
-
-fn game_row(c: &Ctx, g: &GameRow, now: i64) -> El {
+/// A game: when and how it went, what the player brought, how they did, and who they faced.
+fn game_card(c: &Ctx, g: &GameRow, now: i64) -> El {
+    const H: f32 = 84.0;
+    const EDGE_H: f32 = 40.0;
+    const FACE: f32 = 58.0;
+    const SMALL: f32 = 27.0;
     let p = &c.p;
     let (name, key) = champion(c.s, g.me.champion);
     let (outcome, color) = outcome_word(g.outcome, p);
     let played = ago(g.ended, now);
     let id = g.id.clone();
-    let mut under = row().gap(5.0).items_center();
-    if let Some(role) = g.me.role {
-        under = under
-            .child(role_icon_el(role, 12.0, p.faint))
-            .child(text(role.label()).font(ty::SMALL).color(p.muted));
-    }
-    if let Some(opponent) = g.opponent {
-        let vs = format!("against {}", champion(c.s, opponent).0);
-        under = under.child(text(vs).font(ty::SMALL).color(p.faint).truncate().shrink());
-    }
-    pressable(
-        row().key(format!("game-{}", g.id)).w_full().h(56.0).px(12.0).gap(GAP).items_center().radius(12.0),
+    let label = format!(
+        "{name}, {outcome}, {} kills, {} deaths, {} assists, {played}",
+        g.me.kills, g.me.deaths, g.me.assists
+    );
+    let line = |t: String| text(t).font(ty::NUM_SMALL).color(p.text).truncate();
+    let info = col()
+        .w(128.0)
+        .shrink_by(0.0)
+        .gap(4.0)
+        .child(text(queue_name(g.queue)).font(ty::BODY_STRONG).color(color).truncate())
+        .child(line(played))
+        .child(line(format!("{outcome} | {}", clock(g.secs * 1000))));
+
+    let level = (g.me.level > 0).then(|| {
+        el().absolute(-3.0, FACE - 19.0)
+            .size(22.0, 22.0)
+            .radius(11.0)
+            .center()
+            .fill(p.bg)
+            .border(1.0, p.outline)
+            .child(text(g.me.level.to_string()).font(ty::NUM_TINY).color(p.text))
+    });
+    let dd = c.s.dd.as_ref();
+    let keystone = dd.filter(|_| g.me.keystone > 0).map(|d| {
+        let name = d.rune_name(g.me.keystone);
+        c.rune(&d.rune_icon(g.me.keystone), &name, 28.0).help(name)
+    });
+    let tree = dd.and_then(|d| d.tree(g.me.secondary_tree)).map(|t| c.rune(&t.icon, &t.name, 17.0).help(&t.name));
+    let runes = col().w(28.0).h(FACE).shrink_by(0.0).items_center().justify_between().children(keystone).children(tree);
+    let spells = col().gap(4.0).children(g.me.spells.map(|id| match dd.filter(|_| id > 0) {
+        Some(d) => c.spell(&d.spell_key(id), &d.spell_name(id), SMALL),
+        None => vacant(SMALL, p),
+    }));
+    let stats = col()
+        .w(92.0)
+        .shrink_by(0.0)
+        .gap(4.0)
+        .child(text(score(&g.me)).font(ty::NUM).color(p.text))
+        .child(line(format!("{:.2} KDA", g.me.kda())))
+        .child(line(format!("{} CS ({:.1})", g.me.cs, g.cs_per_minute())));
+    let me = row()
+        .shrink_by(0.0)
+        .gap(18.0)
+        .items_center()
+        .child(
+            row()
+                .gap(4.0)
+                .child(el().size(FACE, FACE).shrink_by(0.0).child(face(c, &key, &name, FACE)).children(level))
+                .child(runes),
+        )
+        .child(spells)
+        .child(stats);
+
+    // Two rows of four, the trinket in the last place.
+    let slot = |i: usize| if i == ITEM_SLOTS { Some(g.me.trinket).filter(|&t| t > 0) } else { g.me.items.get(i).copied() };
+    let items = col().shrink_by(0.0).gap(5.0).children(
+        [0..4, 4..ITEM_SLOTS + 1].map(|places| row().gap(5.0).children(places.map(|i| item_slot(c, slot(i), SMALL)))),
+    );
+    let opponent = g.opponent.map(|id| champion(c.s, id));
+    let versus = row()
+        .w(80.0)
+        .shrink_by(0.0)
+        .gap(14.0)
+        .items_center()
+        .justify_end()
+        .children(opponent.into_iter().flat_map(|(name, key)| {
+            [text("VS").font(ty::LABEL_STRONG).color(p.text), face(c, &key, &name, 48.0)]
+        }));
+
+    let mut card = pressable(
+        row()
+            .key(format!("game-{}", g.id))
+            .w_full()
+            .h(H)
+            .pl(28.0)
+            .pr(36.0)
+            .items_center()
+            .justify_between()
+            .radius(12.0)
+            .fill(p.panel)
+            .border(1.0, p.outline),
         p,
         move |s: &mut State, tx: &mut Tx| {
             open_game(s, &id);
@@ -760,39 +887,31 @@ fn game_row(c: &Ctx, g: &GameRow, now: i64) -> El {
         },
     )
     .press_scale(1.0)
-    .label(format!(
-        "{name}, {outcome}, {} kills, {} deaths, {} assists, {played}",
-        g.me.kills, g.me.deaths, g.me.assists
-    ))
-    .child(
-        row()
-            .grow(1.0)
-            .shrink()
-            .gap(12.0)
-            .items_center()
-            .child(c.portrait(&key, &name, 38.0))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .gap(2.0)
-                    .child(text(&name).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&name))
-                    .child(under),
-            ),
+    .label(label)
+    .child(info)
+    .child(me)
+    .child(items)
+    .child(versus);
+    let (ground, edge) = match g.outcome {
+        Outcome::Win => (p.teal, p.mint),
+        Outcome::Loss => (Color::srgb(0x1C1417), Color::srgb(0xFF8DA8)),
+        Outcome::Remake => return card,
+    };
+    card = card.hover(Color::TRANSPARENT).hover_fill(ground).hover_border(edge);
+    // Who won, down the card's right edge.
+    card.child(
+        el().pin(None, Some((H - EDGE_H) / 2.0 - 1.0), Some(0.0), None)
+            .size(10.0, EDGE_H)
+            .corners([10.0, 0.0, 0.0, 10.0])
+            .fill(color),
     )
-    .child(el().w(OUTCOME_W).child(text(outcome).font(ty::LABEL_STRONG).color(color)))
-    .child(number(SCORE_W, score(&g.me), p.text))
-    .child(number(CS_W, format!("{:.1}", g.cs_per_minute()), p.text))
-    .child(item_strip(c, &g.me.items, ITEM))
-    .child(el().w(QUEUE_W).child(text(queue_name(g.queue)).font(ty::LABEL).color(p.muted).truncate()))
-    .child(number(AGO_W, played, p.faint))
 }
 
 fn outcome_word(outcome: Outcome, p: &Palette) -> (&'static str, Color) {
     match outcome {
-        Outcome::Win => ("Win", p.good),
-        Outcome::Loss => ("Loss", p.bad),
-        Outcome::Remake => ("Remake", p.faint),
+        Outcome::Win => ("Victory", p.good),
+        Outcome::Loss => ("Defeat", p.bad),
+        Outcome::Remake => ("Remake", p.muted),
     }
 }
 
@@ -804,38 +923,58 @@ fn number(w: f32, value: String, color: Color) -> El {
     row().w(w).shrink_by(0.0).justify_end().child(text(value).font(ty::NUM_SMALL).color(color))
 }
 
-/// Seven slots, with quiet placeholders so rows line up.
+/// Where an item or spell would be.
+fn vacant(size: f32, p: &Palette) -> El {
+    el().size(size, size).shrink_by(0.0).radius((size * 0.25).min(8.0)).border(1.0, p.line)
+}
+
+fn item_slot(c: &Ctx, id: Option<i64>, size: f32) -> El {
+    let Some(id) = id else { return vacant(size, &c.p) };
+    let name = c.s.dd.as_ref().map(|d| d.item_name(id)).unwrap_or_default();
+    c.item(id, &name, size).help(name)
+}
+
+/// Seven slots, empty ones included, so rows line up.
 fn item_strip(c: &Ctx, items: &[i64], size: f32) -> El {
-    row().gap(3.0).shrink_by(0.0).children((0..ITEM_SLOTS).map(|i| match items.get(i) {
-        Some(&id) => {
-            let name = c.s.dd.as_ref().map(|d| d.item_name(id)).unwrap_or_default();
-            c.item(id, &name, size).help(name)
-        }
-        None => el().size(size, size).radius(size * 0.24).fill(Color::srgba(0xFFFFFF08)),
-    }))
+    row().gap(3.0).shrink_by(0.0).children((0..ITEM_SLOTS).map(|i| item_slot(c, items.get(i).copied(), size)))
 }
 
 // ---------------------------------------------------------------------------------------------
 // One game
 // ---------------------------------------------------------------------------------------------
 
+/// A part of this page: a band that names it, over `body`.
+fn card(band: El, body: El, p: &Palette) -> El {
+    col().w_full().min_w(0.0).child(table_head(band, p)).child(table_body(p).grow(1.0).child(body)).radius(18.0).clip_rounded(18.0)
+}
+
+/// The band of a [`card`]: its name, a note, and anything on the right.
+fn band(title: &str, note: &str, extra: Option<El>, p: &Palette) -> El {
+    row()
+        .w_full()
+        .h(BAND_H)
+        .pl(20.0)
+        .pr(8.0)
+        .gap(10.0)
+        .items_center()
+        .child(text(title).font(ty::HEADING).color(p.text).shrink_by(0.0))
+        .child(text(note).font(ty::SMALL).color(p.faint).truncate().help_when_truncated(note).grow(1.0).shrink())
+        .children(extra)
+}
+
 fn match_view(c: &Ctx, o: &Open) -> El {
-    let (_, key) = champion(c.s, o.row.me.champion);
-    let tint = c.s.assets.champion_centered_splash(&key).and_then(|_| c.s.assets.tint(&key));
-    let c = &Ctx { s: c.s, p: palette(tint), w: c.w, h: c.h };
     let p = &c.p;
-    let mut body = col().w_full().pt(18.0).gap(16.0);
+    let mut body = col().w_full().pt(PAGE_TOP).pb(48.0).gap(16.0).child(hero(c, o));
     let Some(game) = o.game() else {
         // Either source can bring the game, so it has only failed once neither is still trying.
         // The League client's reason comes first.
         let trying = o.game.as_ref().is_some_and(is_loading) || o.analysis.as_ref().is_some_and(is_loading);
         let reasons = [o.game.as_ref().and_then(why), o.analysis.as_ref().and_then(why)];
         let failed = reasons.into_iter().flatten().next().filter(|_| !trying);
-        let state = match failed {
+        return c.page(body.child(match failed {
             Some(e) => empty_state("Couldn't load this game", e, Some(retry_game(p)), p),
             None => empty_state("Loading this game", "Fetching both teams and the timeline.", None, p),
-        };
-        return col().w_full().pb(48.0).child(hero(c, o, &key)).child(c.page(body.child(state)));
+        }));
     };
     let bought = [o.game.as_ref().and_then(Fetch::ready), o.analysis().map(|a| &a.game)]
         .into_iter()
@@ -859,7 +998,7 @@ fn match_view(c: &Ctx, o: &Open) -> El {
         body = body.child(
             el().key("story")
                 .w_full()
-                .grid_columns(&[flexible(), GridTrack::fixed(if c.compact() { 320.0 } else { 380.0 })])
+                .grid_columns(&[flexible(), GridTrack::fixed(if c.compact() { 360.0 } else { 380.0 })])
                 .gap(16.0)
                 .child(graph_panel(c, o, timeline))
                 .child(plays_panel(c, o, timeline)),
@@ -871,7 +1010,7 @@ fn match_view(c: &Ctx, o: &Open) -> El {
         .children(analysis_notice(c, o).map(|n| n.key("analysis-notice")))
         .children(items_panel(c, o, bought.is_some(), &checks).map(|e| e.key("items")))
         .children(game.has_two_sides().then(|| teams_panel(c, o, game).key("teams")));
-    col().w_full().pb(48.0).child(hero(c, o, &key)).child(c.page(body))
+    c.page(body)
 }
 
 fn flexible() -> GridTrack {
@@ -892,118 +1031,112 @@ fn retry_game(p: &Palette) -> El {
     })
 }
 
-fn hero(c: &Ctx, o: &Open, key: &str) -> El {
+fn hero(c: &Ctx, o: &Open) -> El {
+    const H: f32 = 238.0;
     let p = &c.p;
-    let h = if c.h < 760.0 { 200.0 } else { 232.0 };
     let (r, me) = (&o.row, o.game().map_or(&o.row.me, Game::me));
-    let (word, color) = match r.outcome {
-        Outcome::Win => ("Victory", p.good),
-        Outcome::Loss => ("Defeat", p.bad),
-        Outcome::Remake => ("Remake", p.text),
-    };
-    let name = champion(c.s, me.champion).0;
+    let (word, color) = outcome_word(r.outcome, p);
+    let (name, key) = champion(c.s, me.champion);
     let opponent = o.game().and_then(Game::opponent).map(|l| l.champion).or(r.opponent);
     let mut played = o.role().map_or_else(|| name.clone(), |role| format!("{name} {}", role.label().to_lowercase()));
     if let Some(id) = opponent {
         played = format!("{played} against {}", champion(c.s, id).0);
     }
-    let when = format!(
-        "{}, {} long, {}",
-        queue_name(r.queue),
-        clock(r.secs * 1000),
-        ago(r.ended, now_ms(c.s)).to_lowercase()
-    );
-    let back = quiet_button(
-        "back",
-        Some(ui_icon_el(&icons::CHEVRON_DOWN, 13.0, p.muted).rotate(std::f32::consts::FRAC_PI_2)),
-        "All games",
-        p,
-        |s: &mut State, tx: &mut Tx| {
-            close_game(s);
-            tx.scroll_to_y("stage-Review", 0.0);
-        },
-    )
-    .offset(-8.0, 0.0);
-    let left = col()
-        .shrink()
-        .gap(6.0)
-        .child(row().child(back))
-        .child(text(word).font(ty::HERO_SMALL).color(color))
-        .child(text(played).font(ty::HEADING).color(p.text).truncate())
-        .child(text(when).font(ty::LABEL).color(p.muted).truncate());
-    let right = col()
-        .shrink_by(0.0)
-        .items_end()
-        .gap(5.0)
-        .child(text(score(me)).font(ty::FIGURE).color(p.text))
-        .child(
-            text(format!("{:.1} kills and assists per death", me.kda()))
-                .font(ty::LABEL)
-                .color(p.text.alpha(0.82)),
-        )
-        .child(
-            text(format!("{} CS, {:.1} per minute", r.me.cs, r.cs_per_minute()))
-                .font(ty::LABEL)
-                .color(p.muted),
-        );
-    let content = row()
+    let when = format!("{}, {}", queue_name(r.queue), ago(r.ended, now_ms(c.s)).to_lowercase());
+    let back = back_button("back", "All games", p, |s: &mut State, tx: &mut Tx| {
+        close_game(s);
+        tx.scroll_to_y("stage-Review", 0.0);
+    });
+    let figures = [
+        ("Kills, deaths, assists", score(me)),
+        ("KDA", format!("{:.2}", me.kda())),
+        ("CS", r.me.cs.to_string()),
+        ("CS per minute", format!("{:.1}", r.cs_per_minute())),
+        ("Length", clock(r.secs * 1000)),
+    ];
+    let content = col()
         .w_full()
         .h_full()
-        .pt(TITLEBAR_H)
-        .pb(8.0)
-        .items_end()
-        .justify_between()
-        .gap(24.0)
-        .child(left)
-        .child(right);
+        .px(28.0)
+        .pt(18.0)
+        .pb(24.0)
+        .child(back)
+        .child(el().grow(1.0))
+        .child(text(word.to_uppercase()).font(ty::NAME).color(color))
+        .child(text(played).font(ty::BODY_STRONG).color(p.text).truncate().pt(8.0))
+        .child(text(when).font(ty::LABEL).color(p.muted).truncate().pt(2.0))
+        .child(
+            row()
+                .pt(20.0)
+                .gap(if c.compact() { 26.0 } else { 34.0 })
+                .children(figures.map(|(label, value)| figure(label, value, p.text, p))),
+        );
     el().key("review-hero")
         .w_full()
-        .h(h)
-        .child(c.splash(key, h + 130.0, 0.85))
-        .child(c.page(content).h_full())
+        .h(H)
+        .radius(18.0)
+        .clip_rounded(18.0)
+        .fill(p.panel)
+        .border(1.0, p.line)
+        .child(c.hero_art(&key, c.content_w() * 0.6, H))
+        .child(content)
 }
 
 /// The answer to "what happened", before any graph.
 fn verdict(c: &Ctx, notes: &[Note]) -> El {
     let p = &c.p;
-    let side = |good: bool, title: &str, color: Color, nothing: &str| {
-        let mut list = notes.iter().filter(|n| n.good == good).take(NOTES_SHOWN).peekable();
+    let side = |good: bool, title: &str, nothing: &str| {
+        let list: Vec<&Note> = notes.iter().filter(|n| n.good == good).take(NOTES_SHOWN).collect();
+        let caret = ui_icon_el(&icons::CARET_DOWN, 10.0, if good { p.good } else { p.bad });
         let head = row()
-            .px(8.0)
-            .items_center()
+            .w_full()
+            .h(44.0)
+            .px(20.0)
             .gap(9.0)
-            .child(el().size(8.0, 8.0).radius(4.0).fill(color))
-            .child(heading(title, p));
-        let body = if list.peek().is_none() {
-            col().px(8.0).child(text(nothing).font(ty::BODY).color(p.muted))
+            .items_center()
+            .child(if good { caret.rotate(PI) } else { caret })
+            .child(text(title).font(ty::BODY_STRONG).color(p.text));
+        let body = if list.is_empty() {
+            el().w_full().px(20.0).py(18.0).child(text(nothing).font(ty::BODY).color(p.muted))
         } else {
-            col().w_full().gap(4.0).children(list.enumerate().map(|(i, n)| note_row(n, i, p)))
+            let last = list.len() - 1;
+            col().w_full().children(list.into_iter().enumerate().map(|(i, n)| {
+                note_row(n, i, p).border_sides([0.0, 0.0, if i < last { 1.0 } else { 0.0 }, 0.0], p.rule)
+            }))
         };
-        panel(p).min_w(0.0).px(12.0).gap(8.0).child(head).child(body)
+        card(head, body, p)
     };
     el().w_full()
         .equal_columns(2)
         .gap(16.0)
         .items_stretch()
-        .child(side(true, "Went right", p.good, "Nothing stood out in your favour."))
-        .child(side(false, "Went wrong", p.bad, "No big mistakes stood out."))
+        .child(side(true, "What went right", "Nothing stood out in your favour."))
+        .child(side(false, "What went wrong", "No big mistakes stood out."))
 }
 
 fn note_row(n: &Note, i: usize, p: &Palette) -> El {
-    let body = col()
+    let words = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(&n.title).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&n.title))
+        .child(text(&n.detail).font(ty::LABEL).color(p.muted).wrap());
+    let body = row()
         .key(format!("note-{}-{i}", n.good))
         .w_full()
         .min_w(0.0)
-        .px(8.0)
-        .py(6.0)
-        .gap(2.0)
-        .radius(10.0)
-        .child(text(&n.title).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&n.title))
-        .child(text(&n.detail).font(ty::LABEL).color(p.muted).wrap());
+        .min_h(60.0)
+        .px(20.0)
+        .py(9.0)
+        .gap(16.0)
+        .items_center()
+        .child(words);
     let Some(at) = n.at else { return body };
-    pressable(body, p, move |s: &mut State| pin(s, at))
-        .press_scale(1.0)
+    list_row(body, p, move |s: &mut State| pin(s, at))
+        .hover_group()
         .help(format!("Show {} on the graph", clock(at)))
+        .child(ui_icon_el(&icons::CHART, 15.0, p.faint).group_color(p.text))
 }
 
 fn pin(s: &mut State, ms: i64) {
@@ -1079,7 +1212,7 @@ impl Curve {
             Graph::Mine => format!("{} from your plays", percent(v)),
             Graph::Gold => match v.round() as i64 {
                 0 => "Even gold".into(),
-                lead => format!("{} gold", standing(lead)),
+                lead => format!("{} gold {}", short(lead.abs()), if lead > 0 { "ahead" } else { "behind" }),
             },
         }
     }
@@ -1134,26 +1267,28 @@ fn plot(curve: &Curve, o: &Open, selected: Option<i64>, step: i64, p: &Palette) 
     let at = |[x, y]: [f32; 2]| [x * VIEW[0], y * VIEW[1]];
     let end = curve.end();
     let x = |ms: i64| ms as f32 / end as f32 * VIEW[0];
+    let middle = VIEW[1] / 2.0;
+    let dashes = || StrokeStyle::new().with_dash_array([2.0, 4.0]);
     let mut shape = Shape::new();
     let key = o.analysis().map_or(&[][..], |a| a.key.as_slice());
     if let Some(k) = key.iter().find(|k| selected.is_some_and(|ms| (k.start..=k.end).contains(&ms))) {
         let left = x(k.start);
-        shape = shape.rect([left, 0.0, (x(k.end) - left).max(1.0), VIEW[1]], Color::srgba(0xFFFFFF0C));
+        shape = shape.rect([left, 0.0, (x(k.end) - left).max(1.0), VIEW[1]], p.press);
     }
     for tick in (1..).map(|n| n * step).take_while(|ms| *ms < end) {
         shape = shape.line([x(tick), 0.0], [x(tick), VIEW[1]], 1.0, LineCap::Butt, p.line);
     }
     let points: Vec<[f32; 2]> = (0..curve.points.len()).map(|i| curve.place(i)).collect();
     for (good, piece) in halves(&points) {
-        let color = if good { p.good } else { p.bad };
+        let (color, edge) = if good { (p.good, 0.0) } else { (p.bad, VIEW[1]) };
         let line: Vec<[f32; 2]> = piece.iter().map(|&q| at(q)).collect();
         let mut area = line.clone();
         area.extend([at([piece[piece.len() - 1][0], 0.5]), at([piece[0][0], 0.5])]);
         area.dedup();
-        shape = shape.fill(area, color.alpha(0.16)).stroke(line, 2.0, color);
+        let fade = ShapeGradient::linear([0.0, edge], [0.0, middle], [(0.0, color.alpha(0.42)), (1.0, color.alpha(0.08))]);
+        shape = shape.fill_gradient(area, fade).stroke(line, 2.0, color);
     }
-    let middle = VIEW[1] / 2.0;
-    shape = shape.line([0.0, middle], [VIEW[0], middle], 1.0, LineCap::Butt, Color::srgba(0xFFFFFF40));
+    shape = shape.stroke_styled([[0.0, middle], [VIEW[0], middle]], false, 1.0, dashes(), p.faint);
     // A round-capped line of no length is a dot that keeps its shape when the plot is stretched.
     let dot = |shape: Shape, [x, y]: [f32; 2], size: f32, color: Color| {
         shape.line([x, y], [x + 0.001, y], size, LineCap::Round, color)
@@ -1161,15 +1296,15 @@ fn plot(curve: &Curve, o: &Open, selected: Option<i64>, step: i64, p: &Palette) 
     for k in key {
         if let Some(i) = curve.nearest(k.ms) {
             let place = at(curve.place(i));
-            shape = dot(shape, place, 12.0, p.panel);
-            shape = dot(shape, place, 8.0, if k.delta > 0.0 { p.good } else { p.bad });
+            shape = dot(shape, place, 14.0, p.panel);
+            shape = dot(shape, place, 10.0, if k.delta > 0.0 { p.good } else { p.bad });
         }
     }
     if let Some(i) = selected.and_then(|ms| curve.nearest(ms)) {
         let place = at(curve.place(i));
-        shape = shape.line([place[0], 0.0], [place[0], VIEW[1]], 1.0, LineCap::Butt, p.muted);
-        shape = dot(shape, place, 12.0, p.panel);
-        shape = dot(shape, place, 8.0, p.text);
+        shape = shape.stroke_styled([[place[0], 0.0], [place[0], VIEW[1]]], false, 1.0, dashes(), p.muted);
+        shape = dot(shape, place, 14.0, p.text);
+        shape = dot(shape, place, 8.0, p.panel);
     }
     shape.view_box(VIEW[0], VIEW[1])
 }
@@ -1190,7 +1325,7 @@ fn step_cursor(s: &mut State, forward: bool) {
 }
 
 fn graph_panel(c: &Ctx, o: &Open, game: &Game) -> El {
-    const AXIS_W: f32 = 46.0;
+    const AXIS_W: f32 = 54.0;
     const MINUTE: i64 = 60_000;
     let p = &c.p;
     let graph = o.graph();
@@ -1214,14 +1349,24 @@ fn graph_panel(c: &Ctx, o: &Open, game: &Game) -> El {
             })
         }))
     });
-    let mut readout = row().w_full().h(20.0).gap(12.0).items_center();
+    let mut readout = row()
+        .w_full()
+        .h(44.0)
+        .shrink_by(0.0)
+        .px(16.0)
+        .gap(14.0)
+        .items_center()
+        .radius(12.0)
+        .border(1.0, p.outline);
     readout = if let Some(i) = cursor {
         let (ms, height) = curve.points[i];
         let event = game.events.iter().find(|e| Some(e.ms) == selected || e.ms == ms);
         let said = event.zip(c.s.dd.as_ref()).map(|(e, dd)| describe(dd, game, e));
+        let actor = event.and_then(|e| game.player(e.actor)).map(|l| champion(c.s, l.champion));
         readout
-            .child(text(clock(ms)).font(ty::NUM).color(p.muted))
+            .child(text(clock(ms)).font(ty::NUM).color(p.faint))
             .child(text(curve.describe(i, graph)).font(ty::NUM).color(if height >= 0.0 { p.good } else { p.bad }))
+            .children(actor.map(|(name, key)| c.portrait(&key, &name, 24.0)))
             .children(said.map(|w| text(w).font(ty::LABEL).color(p.text).truncate().grow(1.0).shrink()))
     } else {
         let hint = match graph {
@@ -1273,7 +1418,7 @@ fn graph_panel(c: &Ctx, o: &Open, game: &Game) -> El {
         .h(PLOT_H)
         .items_end()
         .justify_between()
-        .children(curve.axis(graph).map(|l| text(l).font(ty::NUM_SMALL).color(p.faint)));
+        .children(curve.axis(graph).map(|l| text(l).font(ty::NUM_SMALL).color(p.muted)));
     let mut times = el().grow(1.0).min_w(0.0).h(16.0);
     // A label too close to the end would run past the plot.
     for tick in (1..).map(|n| n * step).take_while(|ms| *ms * 100 < end * 98) {
@@ -1282,24 +1427,18 @@ fn graph_panel(c: &Ctx, o: &Open, game: &Game) -> El {
                 .w(44.0)
                 .offset(-22.0, 0.0)
                 .center()
-                .child(text(clock(tick)).font(ty::NUM_SMALL).color(p.faint)),
+                .child(text(clock(tick)).font(ty::NUM_SMALL).color(p.muted)),
         );
     }
-    panel(p)
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .h(36.0)
-                .items_center()
-                .justify_between()
-                .gap(12.0)
-                .child(text(title).font(ty::HEADING).color(p.text).truncate().shrink())
-                .children(modes),
-        )
+    let body = col()
+        .w_full()
+        .h(STORY_H)
+        .padding(20.0)
+        .justify_between()
         .child(readout)
         .child(row().w_full().child(surface).child(scale))
-        .child(row().w_full().child(times).child(el().w(AXIS_W)))
+        .child(row().w_full().child(times).child(el().w(AXIS_W)));
+    card(band(title, "", modes, p), body, p)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1355,7 +1494,7 @@ fn plays(c: &Ctx, o: &Open, game: &Game, which: Plays) -> Vec<Play> {
 }
 
 fn plays_panel(c: &Ctx, o: &Open, game: &Game) -> El {
-    const ROW_H: f32 = 48.0;
+    const ROW_H: f32 = 56.0;
     let p = c.p;
     let which = o.plays();
     let has_key = o.analysis().is_some_and(|a| !a.key.is_empty());
@@ -1385,19 +1524,7 @@ fn plays_panel(c: &Ctx, o: &Open, game: &Game) -> El {
                 move |s: &State, i| play_row(s, &list[i], p, ROW_H),
             ))
     };
-    panel(&p)
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .h(36.0)
-                .items_center()
-                .justify_between()
-                .child(heading("Plays", &p))
-                .child(modes),
-        )
-        // As tall as the graph beside it.
-        .child(el().w_full().h(PLOT_H + 60.0).child(body))
+    card(band("Plays", "", Some(modes), &p), el().w_full().h(STORY_H).child(body), &p)
 }
 
 /// The colour of a change in the chance to win, matching the sign it is shown with.
@@ -1410,15 +1537,16 @@ fn swing_color(swing: f64, p: &Palette) -> Color {
 }
 
 fn play_row(s: &State, play: &Play, p: Palette, h: f32) -> El {
-    let c = Ctx { s, p, w: 0.0, h: 0.0 };
+    let c = Ctx::new(s, 0.0, 0.0);
     let ms = play.ms;
     let on = s.review.open.as_ref().is_some_and(|o| o.pinned == Some(ms));
     let face = match &play.champion {
-        Some((name, key)) => c.portrait(key, name, 28.0),
-        None => el().size(28.0, 28.0).shrink_by(0.0).radius(7.0).fill(p.raised),
+        Some((name, key)) => c.portrait(key, name, 34.0),
+        None => el().size(34.0, 34.0).shrink_by(0.0).radius(8.0).fill(p.raised),
     };
-    pressable(row().w_full().h(h).px(8.0).gap(10.0).items_center().radius(10.0), &p, move |s: &mut State| pin(s, ms))
+    pressable(row().w_full().h(h).pl(12.0).pr(20.0).gap(12.0).items_center(), &p, move |s: &mut State| pin(s, ms))
         .press_scale(1.0)
+        .focus_ring(1.0, -1.0, p.good)
         .fill(if on { p.raised } else { Color::TRANSPARENT })
         .checked(on)
         .label(format!("{}, {}", clock(ms), play.title))
@@ -1428,8 +1556,8 @@ fn play_row(s: &State, play: &Play, p: Palette, h: f32) -> El {
             col()
                 .grow(1.0)
                 .shrink()
-                .gap(1.0)
-                .child(text(&play.title).font(ty::LABEL_STRONG).color(p.text).truncate().help_when_truncated(&play.title))
+                .gap(3.0)
+                .child(text(&play.title).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&play.title))
                 .children(
                     play.detail
                         .as_ref()
@@ -1437,7 +1565,10 @@ fn play_row(s: &State, play: &Play, p: Palette, h: f32) -> El {
                 ),
         )
         .child(match play.swing {
-            Some(swing) => number(42.0, percent(swing), swing_color(swing, &p)),
+            Some(swing) => {
+                let value = text(percent(swing)).font(ty::NUM).color(swing_color(swing, &p));
+                row().w(46.0).shrink_by(0.0).justify_end().child(value)
+            }
             None => {
                 let color = if play.good { p.good } else { p.bad };
                 el().size(7.0, 7.0).shrink_by(0.0).radius(3.5).fill(color)
@@ -1451,27 +1582,20 @@ fn play_row(s: &State, play: &Play, p: Palette, h: f32) -> El {
 
 /// `None` for modes without roles, which Coachless has no builds for.
 fn items_panel(c: &Ctx, o: &Open, ordered: bool, checks: &[SlotCheck]) -> Option<El> {
+    const TITLE: &str = "Your items";
     let p = &c.p;
     let (_, build) = o.build.as_ref()?;
-    let head = |context: Option<String>| {
-        row()
+    let message = |m: &str, action: Option<El>| {
+        let line = row()
             .w_full()
-            .items_baseline()
+            .px(20.0)
+            .py(18.0)
+            .items_center()
             .justify_between()
             .gap(16.0)
-            .child(heading("Your items", p))
-            .children(context.map(|t| text(t).font(ty::LABEL).color(p.muted).truncate().shrink()))
-    };
-    let message = |m: &str, action: Option<El>| {
-        panel(p).gap(12.0).child(head(None)).child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(16.0)
-                .child(text(m).font(ty::BODY).color(p.muted).wrap().shrink())
-                .children(action),
-        )
+            .child(text(m).font(ty::BODY).color(p.muted).wrap().shrink())
+            .children(action);
+        card(band(TITLE, "", None, p), line, p)
     };
     let report = match build {
         Fetch::Loading => return Some(message("Loading what Coachless recommends for this champion.", None)),
@@ -1503,69 +1627,68 @@ fn items_panel(c: &Ctx, o: &Open, ordered: bool, checks: &[SlotCheck]) -> Option
     }
     let matched = checks.iter().filter(|k| k.verdict == Verdict::Match).count();
     let bought = checks.iter().filter(|k| k.built.is_some()).count();
-    Some(
-        panel(p)
-            .gap(18.0)
-            .child(head(Some(format!("{}, patch {}", report.rank, report.patch))))
-            .child(
-                text(format!(
-                    "{matched} of {bought} match the best choice. Numbers are win probability added by finishing the item there."
-                ))
-                .font(ty::LABEL)
-                .color(p.muted)
-                .wrap(),
-            )
-            .child(
-                el().w_full()
-                    .equal_columns(checks.len())
-                    .items_start()
-                    .children(checks.iter().map(|k| slot_column(c, k))),
-            ),
-    )
+    let source = text(format!("{}, patch {}", report.rank, report.patch)).font(ty::SMALL).color(p.muted).pr(12.0);
+    let note = format!("{matched} of {bought} match the best choice. Numbers are WPA for finishing the item there.");
+    let slots = el()
+        .w_full()
+        .px(12.0)
+        .pt(18.0)
+        .pb(16.0)
+        .equal_columns(checks.len())
+        .items_start()
+        .children(checks.iter().map(|k| slot_column(c, k)));
+    Some(card(band(TITLE, &note, Some(source), p), slots, p))
 }
 
 fn is_loading<T>(f: &Fetch<T>) -> bool {
     matches!(f, Fetch::Loading)
 }
 
+/// What the player bought for one slot, then what else is bought there. The best of them all is
+/// outlined.
 fn slot_column(c: &Ctx, k: &SlotCheck) -> El {
     const SIZE: f32 = 46.0;
+    const OTHER: f32 = 30.0;
     let p = &c.p;
+    let matched = k.verdict == Verdict::Match;
     let (word, color) = match k.verdict {
         Verdict::Match => ("Best choice".to_string(), p.good),
         Verdict::Behind(gap) => (format!("{gap:.2} below best"), p.bad),
         Verdict::Unscored => ("Rarely bought".into(), p.muted),
         Verdict::NotBought => ("Not bought".into(), p.faint),
     };
-    let ring = if k.verdict == Verdict::Match { p.tint } else { Color::TRANSPARENT };
+    let ring = |on: bool| if on { p.good } else { Color::TRANSPARENT };
     let icon = match &k.built {
-        Some(s) => c.item(s.id, &s.name, SIZE).help(describe_stat(s)),
-        None => el().size(SIZE, SIZE).radius(SIZE * 0.24).fill(Color::srgba(0xFFFFFF08)),
+        Some(s) => c.item_stat(s, SIZE),
+        None => vacant(SIZE, p),
     };
     let name = k.built.as_ref().map_or("", |s| s.name.as_str());
-    let alternative = |s: &Stat| {
+    let alternative = |(i, s): (usize, &Stat)| {
         row()
-            .h(28.0)
-            .gap(7.0)
+            .h(OTHER + 22.0)
+            .gap(6.0)
             .items_center()
             .help(describe_stat(s))
-            .child(c.item(s.id, &s.name, 24.0))
+            .child(ringed(c.item(s.id, &s.name, OTHER), OTHER, OTHER * 0.25, ring(i == 0 && !matched && s.wpa.is_some())))
             .child(
-                el().w(38.0)
-                    .child(text(wpa(s.wpa)).font(ty::NUM_SMALL).color(wpa_color(s.wpa, p))),
+                stacked(
+                    text(wpa(s.wpa)).font(ty::NUM_SMALL).color(wpa_color(s.wpa, p)),
+                    wpa_signal(s.wpa, STEP_SMALL, p),
+                )
+                .items_start()
+                .child(text(games(s.games)).font(ty::NUM_TINY).color(games_color(s.games, p))),
             )
     };
     col()
         .w_full()
         .min_w(0.0)
-        .px(4.0)
         .items_center()
-        .child(text(k.label).font(ty::LABEL).color(p.muted))
-        .child(el().pt(10.0).child(ringed(icon, SIZE, SIZE * 0.24, ring)))
+        .child(tag(k.label, p.faint))
+        .child(el().pt(8.0).child(ringed(icon, SIZE, 8.0, ring(matched))))
         .child(
-            row().w_full().h(38.0).pt(8.0).justify_center().child(
+            row().w_full().h(38.0).px(6.0).pt(6.0).justify_center().child(
                 text(name)
-                    .font(ty::SMALL.lh(14.0))
+                    .font(ty::SMALL.lh(15.0))
                     .color(p.text)
                     .align(Align::Center)
                     .wrap()
@@ -1574,17 +1697,19 @@ fn slot_column(c: &Ctx, k: &SlotCheck) -> El {
             ),
         )
         .child(
-            row().h(26.0).items_center().children(k.built.as_ref().map(|s| {
-                text(wpa(s.wpa)).font(ty::NUM).color(wpa_color(s.wpa, p))
-            })),
+            col().h(82.0).pt(8.0).gap(8.0).items_center().children(
+                k.built.iter().flat_map(|s| [wpa_stat(s.wpa, p), games_stat(s.games, p)].map(El::items_center)),
+            ),
         )
         .child(text(word).font(ty::SMALL).color(color).truncate())
         .child(
             col()
-                .pt(12.0)
+                .w_full()
+                .mt(14.0)
+                .pt(8.0)
                 .items_center()
-                .children((!k.others.is_empty()).then(|| text("Others").font(ty::SMALL).color(p.faint)))
-                .children(k.others.iter().map(alternative)),
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+                .children(k.others.iter().enumerate().map(alternative)),
         )
 }
 
@@ -1594,7 +1719,9 @@ fn slot_column(c: &Ctx, k: &SlotCheck) -> El {
 
 /// Space for both sides' items on the same line as their numbers.
 const WIDE: f32 = 1200.0;
-const FACE: f32 = 34.0;
+const PORTRAIT: f32 = 36.0;
+/// From the card's edge to a player, and from a player to the middle.
+const SIDE: f32 = 20.0;
 
 fn teams_panel(c: &Ctx, o: &Open, game: &Game) -> El {
     let p = &c.p;
@@ -1614,10 +1741,10 @@ fn teams_panel(c: &Ctx, o: &Open, game: &Game) -> El {
         col()
             .w_full()
             .min_w(0.0)
-            .px(8.0)
+            .px(SIDE)
             .gap(3.0)
             .child(text(name).font(ty::HEADING).color(p.text).align(align))
-            .child(text(&totals).font(ty::LABEL).color(p.muted).align(align).truncate().help_when_truncated(&totals))
+            .child(text(&totals).font(ty::SMALL).color(p.muted).align(align).truncate().help_when_truncated(&totals))
     };
     let lead = |l: &Line, r: &Line| {
         let gold = l.gold - r.gold;
@@ -1629,9 +1756,11 @@ fn teams_panel(c: &Ctx, o: &Open, game: &Game) -> El {
         };
         text(words).font(ty::NUM_SMALL).color(color).help("Gold ahead or behind in this lane")
     };
-    panel(p)
-        .px(12.0)
-        .gap(8.0)
+    let head = col()
+        .w_full()
+        .pt(14.0)
+        .pb(8.0)
+        .gap(12.0)
         .child(
             el().w_full()
                 .grid_columns(&columns)
@@ -1643,33 +1772,37 @@ fn teams_panel(c: &Ctx, o: &Open, game: &Game) -> El {
             el().w_full()
                 .grid_columns(&columns)
                 .child(labels(false, wide, p))
-                .child(el().center().child(text("Gold gap").font(ty::SMALL).color(p.faint)))
+                .child(el().center().child(text("Gold gap").font(ty::SMALL).color(p.muted)))
                 .child(labels(true, wide, p)),
-        )
-        .children(lanes.into_iter().map(|(role, l, r)| {
-            let me = |line: Option<&Line>| line.is_some_and(|l| l.id == game.me().id);
-            let half = |line: Option<&Line>, mirrored| {
-                el().w_full()
-                    .min_w(0.0)
-                    .px(8.0)
-                    .py(6.0)
-                    .radius(12.0)
-                    .fill(if me(line) { p.raised } else { Color::TRANSPARENT })
-                    .children(line.map(|l| player(c, l, mirrored, wide)))
-            };
+        );
+    let last = lanes.len().saturating_sub(1);
+    let rows = lanes.into_iter().enumerate().map(|(i, (role, l, r))| {
+        let half = |line: Option<&Line>, mirrored| {
             el().w_full()
-                .grid_columns(&columns)
+                .h_full()
+                .min_w(0.0)
+                .px(SIDE)
+                .py(8.0)
                 .items_center()
-                .child(half(l, false))
-                .child(
-                    col()
-                        .items_center()
-                        .gap(4.0)
-                        .children(role.map(|r| role_icon_el(r, 15.0, p.muted).help(r.label())))
-                        .children(l.zip(r).map(|(l, r)| lead(l, r))),
-                )
-                .child(half(r, true))
-        }))
+                .fill(if line.is_some_and(|l| l.id == game.me().id) { p.raised } else { Color::TRANSPARENT })
+                .children(line.map(|l| player(c, l, mirrored, wide)))
+        };
+        el().w_full()
+            .grid_columns(&columns)
+            .items_stretch()
+            .border_sides([0.0, 0.0, if i < last { 1.0 } else { 0.0 }, 0.0], p.rule)
+            .child(half(l, false))
+            .child(
+                col()
+                    .items_center()
+                    .justify_center()
+                    .gap(4.0)
+                    .children(role.map(|r| role_icon_el(r, 16.0, p.muted).help(r.label())))
+                    .children(l.zip(r).map(|(l, r)| lead(l, r))),
+            )
+            .child(half(r, true))
+    });
+    card(head, col().w_full().children(rows), p)
 }
 
 fn with_role<'a>(team: &[&'a Line], role: Role) -> Option<&'a Line> {
@@ -1701,25 +1834,26 @@ fn cells(mut cells: Vec<El>, mirrored: bool) -> El {
     if mirrored {
         cells.reverse();
     }
-    row().w_full().gap(10.0).items_center().children(cells)
+    row().w_full().gap(CELL_GAP).items_center().children(cells)
 }
 
+const CELL_GAP: f32 = 14.0;
 const KDA_W: f32 = 82.0;
-const TEAM_CS_W: f32 = 32.0;
-const GOLD_W: f32 = 42.0;
-const TEAM_ITEM: f32 = 22.0;
+const TEAM_CS_W: f32 = 34.0;
+const GOLD_W: f32 = 44.0;
+const TEAM_ITEM: f32 = 24.0;
 const TEAM_ITEMS_W: f32 = TEAM_ITEM * ITEM_SLOTS as f32 + 3.0 * (ITEM_SLOTS - 1) as f32;
 
 fn labels(mirrored: bool, wide: bool, p: &Palette) -> El {
     let label = |w: f32, t: &str| {
-        row().w(w).shrink_by(0.0).justify_end().child(text(t).font(ty::SMALL).color(p.faint))
+        row().w(w).shrink_by(0.0).justify_end().child(text(t).font(ty::SMALL).color(p.muted))
     };
-    let mut out = vec![el().w(FACE), el().grow(1.0)];
+    let mut out = vec![el().w(PORTRAIT), el().grow(1.0)];
     if wide {
         out.push(el().w(TEAM_ITEMS_W));
     }
     out.extend([label(KDA_W, "K / D / A"), label(TEAM_CS_W, "CS"), label(GOLD_W, "Gold")]);
-    cells(out, mirrored).px(8.0)
+    cells(out, mirrored).px(SIDE)
 }
 
 fn player(c: &Ctx, l: &Line, mirrored: bool, wide: bool) -> El {
@@ -1735,14 +1869,15 @@ fn player(c: &Ctx, l: &Line, mirrored: bool, wide: bool) -> El {
             text(&l.name).font(ty::SMALL).color(p.faint).align(align).truncate().help_when_truncated(&l.name)
         }));
     let items = item_strip(c, &l.items, TEAM_ITEM);
-    let mut out = vec![c.portrait(&key, &name, FACE), who];
+    let mut out = vec![c.portrait(&key, &name, PORTRAIT), who];
     let below = if wide {
         out.push(items);
         None
     } else {
         // Under the name, clear of the portrait.
         let strip = row().w_full().pt(5.0);
-        Some(if mirrored { strip.pr(FACE + 10.0).justify_end() } else { strip.pl(FACE + 10.0) }.child(items))
+        let inset = PORTRAIT + CELL_GAP;
+        Some(if mirrored { strip.pr(inset).justify_end() } else { strip.pl(inset) }.child(items))
     };
     out.extend([
         number(KDA_W, score(l), p.text),
@@ -1794,6 +1929,7 @@ fn use_recorded_items(s: &mut State) -> BuildReport {
 
 #[cfg(test)]
 mod tests {
+    use super::super::theme::palette;
     use super::*;
 
     #[test]
@@ -1822,7 +1958,7 @@ mod tests {
 
     #[test]
     fn swings_are_coloured_by_their_sign_not_by_who_the_play_helped() {
-        let p = palette(None);
+        let p = palette();
         let game = sample::analysis().game;
         let team = game.me().team;
         // In the recorded game some towers fell while the chance to win drifted the other way.

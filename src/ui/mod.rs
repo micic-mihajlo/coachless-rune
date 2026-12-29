@@ -26,6 +26,7 @@ use rune::{Cx, El, Latest, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el}
 use crate::account::Account;
 use crate::api::{self, Query};
 use crate::assets::{self, AssetStore};
+use crate::cache::{ANSWERS, Edition};
 use crate::coachless::{
     BuildReport, DDragonData, FunBuildEntry, PatchScope, RankBracket, RecommendedBuild, Role,
     TierEntry,
@@ -39,6 +40,9 @@ const LCU_DRAFT_SECONDS: f64 = 1.0;
 /// On other tabs it only has to notice that champ select started.
 const LCU_IDLE_SECONDS: f64 = 5.0;
 const TOAST_SECONDS: f64 = 4.5;
+/// Loads quicker than this go unmentioned. Most answers are already on this PC, and a message that
+/// is gone in a moment only flickers.
+const LOADING_SECONDS: f64 = 0.15;
 const SPIN_STEPS: usize = 18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,10 +68,6 @@ pub enum Section {
 }
 
 impl Tab {
-    /// Tabs in the titlebar. Roulette opens from the tier list and home, saved builds from builds.
-    pub const NAV: [Tab; 7] =
-        [Tab::Home, Tab::Builds, Tab::TierList, Tab::Stats, Tab::ChampSelect, Tab::Review, Tab::ProPlay];
-
     pub fn label(self) -> &'static str {
         match self {
             Tab::Home => "Home",
@@ -90,13 +90,9 @@ pub enum PickerMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Menu {
-    Patch,
-    Rank,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TierSort {
+    /// By tier, then by win rate inside each.
+    Tier,
     Winrate,
     Pick,
     Ban,
@@ -157,10 +153,20 @@ pub enum ListResult {
 
 pub struct State {
     pub tab: Tab,
-    pub menu: Option<Menu>,
+    /// The sidebar shows only its icons.
+    pub folded: bool,
     pub rank: RankBracket,
     pub scope: PatchScope,
+    /// The card at the front of Home's stack.
+    pub spotlight: usize,
+    /// Rank and patch while the player is still choosing them.
+    pub filters: Option<(RankBracket, PatchScope)>,
     pub dd: Option<Arc<DDragonData>>,
+    /// The edition each of these was asked for in. A newer one means asking again.
+    dd_from: Edition,
+    report_from: Edition,
+    list_from: Edition,
+    fun_from: Edition,
 
     pub recent: Vec<Recent>,
     pub role: Role,
@@ -174,6 +180,9 @@ pub struct State {
     pub build_load: Load,
     pub build_error: Option<String>,
     pub section: Section,
+    /// Whether the player has scrolled to the item tables since opening this champion. They take
+    /// six requests, so until then builds load without them.
+    pub tables: bool,
     pub comparing: bool,
     pub pinned: Option<Pinned>,
 
@@ -188,6 +197,10 @@ pub struct State {
     pub roulette_anim: RouletteAnim,
     pub list_load: Load,
     pub list_error: Option<String>,
+    /// Where something started loading, and when.
+    loading: Option<((Tab, Section), f64)>,
+    /// Whether that has taken long enough to say so. See [`Ctx::loading`].
+    pub slow: bool,
 
     pub picker_open: Option<PickerMode>,
     pub picker_search: TextEdit,
@@ -216,6 +229,7 @@ pub struct State {
     pub is_scene: bool,
     pub assets: AssetStore,
     assets_dirty: Arc<AtomicBool>,
+    dd_worker: Latest<Result<Option<DDragonData>, String>>,
     build_worker: Latest<BuildResult>,
     list_worker: Latest<ListResult>,
     lcu_worker: ClientJob<LcuState>,
@@ -227,10 +241,16 @@ impl Default for State {
     fn default() -> Self {
         Self {
             tab: Tab::Home,
-            menu: None,
+            folded: false,
+            spotlight: 1,
             rank: RankBracket::EmeraldPlus,
             scope: PatchScope::default(),
+            filters: None,
             dd: None,
+            dd_from: Edition::default(),
+            report_from: Edition::default(),
+            list_from: Edition::default(),
+            fun_from: Edition::default(),
             recent: Vec::new(),
             role: Role::Mid,
             champ_name: String::new(),
@@ -242,10 +262,11 @@ impl Default for State {
             build_load: Load::Loading,
             build_error: None,
             section: Section::default(),
+            tables: false,
             comparing: false,
             pinned: None,
             tl_role: Role::All,
-            tl_sort: TierSort::Winrate,
+            tl_sort: TierSort::Tier,
             tl_search: TextEdit::new(""),
             off_meta_only: false,
             tier_list: Vec::new(),
@@ -255,6 +276,8 @@ impl Default for State {
             roulette_anim: RouletteAnim::Idle,
             list_load: Load::Idle,
             list_error: None,
+            loading: None,
+            slow: false,
             picker_open: None,
             picker_search: TextEdit::new(""),
             picker_tag: None,
@@ -278,6 +301,7 @@ impl Default for State {
             is_scene: false,
             assets: AssetStore::default(),
             assets_dirty: Arc::new(AtomicBool::new(false)),
+            dd_worker: Latest::default(),
             build_worker: Latest::default(),
             list_worker: Latest::default(),
             lcu_worker: ClientJob::default(),
@@ -289,6 +313,8 @@ impl Default for State {
 
 impl State {
     pub fn attach_waker(&mut self, waker: Waker) {
+        ANSWERS.attach_waker(waker.clone());
+        self.dd_worker.set_waker(waker.clone());
         self.build_worker.set_waker(waker.clone());
         self.list_worker.set_waker(waker.clone());
         self.lcu_worker.set_waker(waker.clone());
@@ -348,9 +374,7 @@ impl State {
                 && !(p.champion_key == report.champion_key
                     && p.role == report.role
                     && p.patch == report.patch
-                    && p.build.keystone_id == build.keystone_id
-                    && p.build.first_item_id == build.first_item_id
-                    && p.build.second_item_id == build.second_item_id)
+                    && p.build.core() == build.core())
         })
     }
 
@@ -367,8 +391,15 @@ pub fn request_meta(s: &mut State) {
     s.assets.retry_failed();
     s.build_load = Load::Loading;
     s.build_error = None;
+    s.dd_from = ANSWERS.edition();
     s.build_worker.request((), |()| {
         let account = crate::account::restore(api::API, Credentials::system());
+        // On the side, so numbers already saved on this PC don't wait for Coachless to answer.
+        let unchecked = account.clone();
+        std::thread::spawn(move || {
+            let _ = unchecked.bearer(None);
+            ANSWERS.tidy();
+        });
         BuildResult::Meta(Box::new(api::load_metadata()), account, recent::load())
     });
 }
@@ -377,13 +408,27 @@ pub fn request_builds(s: &mut State) {
     if s.is_scene {
         return;
     }
-    let Some(dd) = s.dd.clone() else {
+    if s.dd.is_none() {
         request_meta(s);
         return;
-    };
+    }
     if s.champ_name.is_empty() {
         return;
     }
+    s.build_load = Load::Loading;
+    s.build_error = None;
+    ask_for_builds(s);
+    open_part(s);
+    // The champion's win, pick and ban rates come from the tier list, which new filters clear.
+    if s.tab == Tab::Builds && s.tier_list.is_empty() && s.list_load == Load::Idle {
+        request_list(s);
+    }
+}
+
+/// Asks for the open champion's builds. Unless [`State::build_load`] says they are loading, this
+/// only updates the ones on screen, and [`poll`] puts the newer numbers in quietly.
+fn ask_for_builds(s: &mut State) {
+    let Some(dd) = s.dd.clone() else { return };
     let query = Query {
         champion: s.champ_name.clone(),
         role: s.role,
@@ -391,12 +436,18 @@ pub fn request_builds(s: &mut State) {
         scope: s.scope,
         vs: s.vs_name.clone(),
     };
-    s.build_load = Load::Loading;
-    s.build_error = None;
-    s.build_worker.request((dd, query, s.account.clone()), |(dd, q, auth)| {
-        BuildResult::Report(api::fetch_builds(&dd, &q, &auth))
+    s.report_from = ANSWERS.edition();
+    let tables = s.tables;
+    s.build_worker.request((dd, query, s.account.clone()), move |(dd, q, auth)| {
+        BuildResult::Report(api::fetch_builds(&dd, &q, &auth, tables))
     });
-    open_part(s);
+}
+
+/// The item tables came into view.
+fn show_tables(s: &mut State) {
+    if !std::mem::replace(&mut s.tables, true) && !s.is_scene {
+        ask_for_builds(s);
+    }
 }
 
 /// Loads the open part of the champion page. Runs again whenever the champion or filters change.
@@ -425,6 +476,7 @@ fn request_list(s: &mut State) {
     s.list_error = None;
     if s.tab == Tab::Roulette {
         let role = s.fun_role;
+        s.fun_from = ANSWERS.edition();
         s.fun_builds.clear();
         s.roulette_anim = RouletteAnim::Idle;
         s.list_worker.request((), move |()| {
@@ -432,6 +484,7 @@ fn request_list(s: &mut State) {
         });
     } else {
         let role = s.tl_role;
+        s.list_from = ANSWERS.edition();
         s.list_worker.request((), move |()| {
             ListResult::Tier(api::fetch_tier_list(&dd, role, rank, scope, &auth))
         });
@@ -478,7 +531,8 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     let empty = match tab {
         Tab::Builds => s.report.is_none() && s.build_load == Load::Idle,
         Tab::Home | Tab::TierList => s.tier_list.is_empty(),
-        Tab::Roulette => s.fun_builds.is_empty(),
+        // New picks would spin the reel back to the start, so they only come in on a new visit.
+        Tab::Roulette => s.fun_builds.is_empty() || s.fun_from != ANSWERS.edition(),
         Tab::ChampSelect => {
             request_lcu(s);
             draft::open(s);
@@ -509,10 +563,24 @@ pub fn change_filters(s: &mut State, change: impl FnOnce(&mut State)) {
     refresh(s);
 }
 
+pub fn open_filters(s: &mut State) {
+    s.filters = Some((s.rank, s.scope));
+}
+
+/// Closing the dialog is what applies it. Coachless is only asked when something changed.
+pub fn close_filters(s: &mut State) {
+    if let Some(chosen) = s.filters.take()
+        && chosen != (s.rank, s.scope)
+    {
+        change_filters(s, |s| (s.rank, s.scope) = chosen);
+    }
+}
+
 fn show_champion(s: &mut State, name: &str, key: &str) {
     s.champ_name = name.into();
     s.champ_key = key.into();
     s.build_index = 0;
+    s.tables = false;
 }
 
 /// The role a champion is played in most, once the full tier list has loaded.
@@ -549,7 +617,6 @@ pub fn set_matchup(s: &mut State, name: &str, key: &str) {
 }
 
 pub fn open_picker(s: &mut State, mode: PickerMode) {
-    s.menu = None;
     s.picker_open = Some(mode);
     s.picker_search = TextEdit::new("");
     s.picker_tag = None;
@@ -633,7 +700,6 @@ pub fn start_import(s: &mut State, plan: ImportPlan) -> bool {
 }
 
 pub fn open_account(s: &mut State) {
-    s.menu = None;
     s.account_open = true;
     if s.sign_in != SignIn::Checking {
         s.sign_in = SignIn::Idle;
@@ -671,11 +737,11 @@ pub fn sign_out(s: &mut State) {
     change_filters(s, |s| s.scope.extra = 0);
 }
 
-/// Coachless stopped accepting the sign-in, so Pro filters no longer apply.
+/// Coachless stopped accepting the sign-in, so Premium filters no longer apply.
 fn session_ended(s: &mut State) {
     s.account = Account::default();
     change_filters(s, |s| s.scope.extra = 0);
-    s.say("Coachless signed you out. Sign in again for Pro stats.", false);
+    s.say("Coachless signed you out. Sign in again for Premium stats.", false);
 }
 
 /// Takes the answer to [`request_builds`].
@@ -696,6 +762,32 @@ fn land_report(s: &mut State, result: Result<BuildReport, String>) {
             s.build_error = Some(e);
         }
     }
+}
+
+/// Puts newer numbers in the build on screen, wherever it is in the list now.
+fn update_report(s: &mut State, report: BuildReport) {
+    let open = s.build().map(RecommendedBuild::core);
+    s.build_index = report.builds.iter().position(|b| Some(b.core()) == open).unwrap_or(0);
+    s.report = Some(report);
+}
+
+/// Takes in newer patches and names. The chosen patch stays chosen, except that the newest one
+/// gives way to a newer one.
+fn update_metadata(s: &mut State, dd: DDragonData) {
+    let patches = |dd: &DDragonData| -> Vec<_> { dd.patches.iter().map(|p| (p.major, p.patch)).collect() };
+    let now = patches(&dd);
+    let before = s.dd.replace(Arc::new(dd)).map_or_else(Vec::new, |old| patches(&old));
+    if now == before {
+        return;
+    }
+    let index = match s.scope.index {
+        0 => 0,
+        i => now.iter().position(|p| before.get(i) == Some(p)).unwrap_or(0),
+    };
+    // Answers are looked up by their patch's place in the list, and the places have changed.
+    matchups::forget(s);
+    explore::forget(s);
+    change_filters(s, |s| s.scope.index = index);
 }
 
 /// Puts the open champion at the front of the recent list on the home page.
@@ -748,6 +840,24 @@ pub fn tick_spin(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
+/// Asks again for what's on screen when there may be newer numbers. The ones it shows stay up until
+/// those land. The other screens do the same in their own `poll`.
+fn renew(s: &mut State, tx: &Tx) {
+    let Some(dd) = s.dd.clone().filter(|_| !s.is_scene && tx.window_visible()) else { return };
+    let edition = ANSWERS.edition();
+    if s.dd_from != edition {
+        s.dd_from = edition;
+        s.dd_worker.request(dd, |dd| api::newer_metadata(&dd));
+    }
+    let list_shown = s.list_load == Load::Idle && !s.tier_list.is_empty();
+    let build_shown = s.build_load == Load::Idle && s.shown_report().is_some();
+    match s.tab {
+        Tab::Home | Tab::TierList if list_shown && s.list_from != edition => request_list(s),
+        Tab::Builds | Tab::ChampSelect if build_shown && s.report_from != edition => ask_for_builds(s),
+        _ => {}
+    }
+}
+
 /// Polls the League client: often on its own tab, now and then on the others, and never while the
 /// window is hidden.
 fn tick_lcu(s: &mut State, now: f64, tx: &mut Tx) {
@@ -768,6 +878,27 @@ fn tick_lcu(s: &mut State, now: f64, tx: &mut Tx) {
     s.lcu_next_poll = Some(next);
     tx.wake_at(next);
     request_lcu(s);
+}
+
+/// Notices when what a screen waits for takes long enough to mention.
+fn tick_loading(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.is_scene {
+        return false;
+    }
+    let busy = (s.dd.is_none() && s.build_error.is_none())
+        || s.build_load == Load::Loading
+        || s.list_load == Load::Loading
+        || s.matchups.loading()
+        || s.explore.loading()
+        || s.draft.loading();
+    let place = (s.tab, s.section);
+    s.loading = busy.then(|| s.loading.filter(|(at, _)| *at == place).unwrap_or((place, now)));
+    let due = s.loading.map(|(_, since)| since + LOADING_SECONDS);
+    let slow = due.is_some_and(|due| now + 0.002 >= due);
+    if let Some(due) = due.filter(|_| !slow) {
+        tx.wake_at(due);
+    }
+    std::mem::replace(&mut s.slow, slow) != slow
 }
 
 fn tick_toast(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -814,8 +945,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= proplay::poll(s, now, tx);
     changed |= saved::poll(s, now, tx);
 
+    if let Some(Ok(Some(dd))) = s.dd_worker.take() {
+        changed = true;
+        update_metadata(s, dd);
+    }
     if let Some(result) = s.build_worker.take() {
         changed = true;
+        let updating = s.build_load == Load::Idle;
         s.build_load = Load::Idle;
         match result {
             BuildResult::Meta(meta, account, recent) => match *meta {
@@ -830,6 +966,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 Err(e) => s.build_error = Some(e),
             },
+            // Without newer numbers, the ones on screen are still the best there are.
+            BuildResult::Report(result) if updating => {
+                if let Ok(report) = result {
+                    update_report(s, report);
+                }
+            }
             BuildResult::Report(result) => {
                 if result.is_ok() {
                     tx.animated();
@@ -857,13 +999,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok((account, saved)) => {
                 s.account = account;
                 s.sign_in = SignIn::Idle;
-                // Without Pro the dialog stays open to say so.
+                // Without Premium the dialog stays open to say so.
                 s.account_open &= !s.account.has_pro();
                 tx.animated();
                 if !saved {
                     s.say("Signed in, but Windows couldn't save it. You'll sign in again next time.", false);
                 } else if s.account.has_pro() {
-                    s.say("Signed in. Pro stats are unlocked.", true);
+                    s.say("Signed in. Premium stats are unlocked.", true);
                 }
                 change_filters(s, |_| {});
             }
@@ -880,6 +1022,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.animated();
         session_ended(s);
     }
+    if let Some(why) = ANSWERS.take_trouble() {
+        changed = true;
+        tx.animated();
+        s.say(format!("{why} Showing the last stats it sent."), false);
+    }
+    renew(s, tx);
+    changed |= tick_loading(s, now, tx);
     changed | tick_toast(s, now, tx)
 }
 
@@ -888,23 +1037,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let tint_key = match s.tab {
-        Tab::Builds => Some(s.champ_key.as_str()).filter(|k| !k.is_empty()),
-        Tab::ChampSelect => s.lcu.local_champion.is_some().then_some(s.champ_key.as_str()),
-        Tab::Roulette => s.fun_builds.get(s.roulette_pick).map(|b| b.champion_key.as_str()),
-        Tab::Home | Tab::TierList | Tab::Stats | Tab::Review | Tab::ProPlay | Tab::Saved => None,
-    };
-    let c = Ctx {
-        s,
-        p: theme::palette(tint_key.and_then(|k| {
-            // The tint is worked out while the splash loads, so ask for it on every page.
-            s.assets.champion_centered_splash(k)?;
-            s.assets.tint(k)
-        })),
-        w: cx.window_width(),
-        h: cx.window_height(),
-    };
-    let stage = match s.tab {
+    let (window_w, insets) = (cx.window_width(), cx.chrome_insets());
+    let side = chrome::sidebar_w(s, window_w);
+    let c = Ctx::new(s, window_w - side, cx.window_height());
+    let page = match s.tab {
         Tab::Home => home::view(&c),
         Tab::Builds => builds::view(&c),
         Tab::TierList => tierlist::view(&c),
@@ -924,15 +1060,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             col()
                 .key(format!("stage-{}", s.tab.label()))
-                .w_full()
-                .h_full()
+                .pin(Some(side), Some(0.0), Some(0.0), Some(0.0))
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(stage)
+                // Keeps what scrolls away clear of the window's own buttons.
+                .scroll_edge_fade(24.0)
+                // Rows reached by keyboard stop clear of a table's labels.
+                .scroll_margin_sides([chrome::TITLEBAR_H + 44.0, 0.0, 12.0, 0.0])
+                .child(page)
                 .transition(Transition::none()),
         )
-        .child(chrome::titlebar(&c, cx.chrome_insets().trailing));
-    if let Some(menu) = s.menu {
-        root = root.child(chrome::menu(&c, menu));
+        .child(chrome::strip(side))
+        .child(chrome::sidebar(&c, window_w, insets.leading));
+    if s.tab == Tab::Saved {
+        root = root.children(saved::dialogs(&c));
+    }
+    if let Some((rank, scope)) = s.filters {
+        root = root.child(chrome::filters(&c, rank, scope));
     }
     if let Some(mode) = s.picker_open {
         root = root.child(picker::view(&c, mode));
@@ -949,6 +1092,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coachless::Patch;
     use crate::scenes;
 
     fn demo() -> State {
@@ -986,6 +1130,50 @@ mod tests {
         assert!(s.shown_report().is_none() && s.build().is_none());
         import(&mut s);
         assert!(!s.importing);
+    }
+
+    #[test]
+    fn newer_numbers_stay_with_the_build_the_player_chose() {
+        let mut s = demo();
+        open_jax(&mut s);
+        select_build(&mut s, 1);
+        let chosen = s.build().unwrap().core();
+        let mut newer = scenes::jax_report();
+        newer.builds.reverse();
+        newer.builds.iter_mut().for_each(|b| b.games += 1);
+        update_report(&mut s, newer);
+        assert_eq!(s.build().unwrap().core(), chosen);
+        assert_ne!(s.build_index, 1);
+    }
+
+    #[test]
+    fn item_tables_are_wanted_until_another_champion_opens() {
+        let mut s = demo();
+        assert!(!s.tables);
+        show_tables(&mut s);
+        // They are still on screen, so another role has to bring its own.
+        set_role(&mut s, Role::Mid);
+        assert!(s.tables);
+        choose_champion(&mut s, PickerMode::Champion, "Jax", "Jax");
+        assert!(!s.tables);
+    }
+
+    #[test]
+    fn a_new_patch_replaces_the_newest_but_never_a_chosen_one() {
+        for (chosen, label) in [(0, "16.25"), (1, "16.23")] {
+            let mut s = State::default();
+            scenes::tier_list(&mut s);
+            s.scope.index = chosen;
+            let mut dd = scenes::demo_metadata();
+            dd.patches.iter_mut().for_each(|p| p.matches += 1);
+            update_metadata(&mut s, dd.clone());
+            assert!(!s.tier_list.is_empty(), "more games on the same patches change nothing else");
+            let new = Patch { label: "16.25".into(), major: 16, patch: 25, matches: 1 };
+            dd.patches.insert(0, new);
+            update_metadata(&mut s, dd);
+            assert_eq!(s.dd.as_ref().unwrap().patch_label(s.scope), label);
+            assert!(s.tier_list.is_empty(), "numbers filed under the old places are gone");
+        }
     }
 
     #[test]

@@ -690,7 +690,7 @@ fn write_to(path: &Path, library: &Library) -> Result<(), String> {
 /// Reads the builds saved on coachless.gg. Nothing is ever written to the account.
 pub fn fetch_account(dd: &DDragonData, auth: &Account) -> Result<Vec<SavedBuild>, String> {
     let rows: Value = api::fetch("User/GetSavedBuilds", auth).map_err(|e| match e {
-        ApiError::Locked => "Coachless only keeps saved builds for accounts with Pro.".into(),
+        ApiError::Locked => "Coachless only keeps saved builds for accounts with Premium.".into(),
         other => other.message(),
     })?;
     let rows = rows.as_array().ok_or("Coachless sent saved builds this version can't read.")?;

@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rune::{App, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
 
-const NAME: &str = "Coachless Rune";
+const NAME: &str = "Coachless";
 /// Identifies the install, its uninstall entry and the running instance. Must match `id` in
 /// `Cargo.toml`'s `[package.metadata.rune.bundle]`, and must never change once released.
 const APP_ID: &str = "com.coachless-rune.app";
@@ -159,7 +159,7 @@ mod tests {
         assert_eq!((icon.width, icon.height, icon.rgba.len()), (16, 16, 16 * 16 * 4));
         let px = |x: usize, y: usize| &icon.rgba[(y * 16 + x) * 4..][..4];
         assert_eq!(px(0, 0)[3], 0, "corners are transparent");
-        assert_eq!(px(10, 5), [0xFF, 0x8A, 0x5B, 0xFF], "ember facet is top right");
-        assert_eq!(px(8, 11), [0xF4, 0xF1, 0xEA, 0xFF], "base facet is at the bottom");
+        assert_eq!(px(10, 4), [0xFF; 4], "the mark points up and to the right");
+        assert_eq!(px(10, 11), [0x10, 0x10, 0x11, 0xFF], "under its point is only the tile");
     }
 }

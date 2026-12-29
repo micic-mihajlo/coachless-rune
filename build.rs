@@ -15,7 +15,7 @@ fn main() {
         "coachless-rune.exe",
         env!("CARGO_PKG_VERSION"),
     )
-    .names("Coachless Rune", "Coachless Rune", "Coachless Rune");
+    .names("Coachless", "Coachless", "Coachless");
     if let Err(err) = embed(&resources) {
         panic!("{err}");
     }

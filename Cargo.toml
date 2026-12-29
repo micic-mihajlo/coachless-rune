@@ -35,7 +35,7 @@ rune-svg.opt-level = 3
 
 # `id`, `name` and the binary name must match `src/shell.rs`.
 [package.metadata.rune.bundle]
-name = "Coachless Rune"
+name = "Coachless"
 id = "com.coachless-rune.app"
 publisher = "CN=Coachless Rune"
 icon = "assets/icon.ico"

@@ -4,6 +4,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use crate::assets::COACHLESS_CDN;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     All,
@@ -101,6 +103,17 @@ impl RankTier {
         }
     }
 
+    pub fn crest_url(self) -> String {
+        let name = match self {
+            RankTier::Gold => "gold",
+            RankTier::Platinum => "platinum",
+            RankTier::Emerald => "emerald",
+            RankTier::Diamond => "diamond",
+            RankTier::Master => "master",
+        };
+        format!("{COACHLESS_CDN}ranked-emblem/{name}_simple_b.png")
+    }
+
     fn api_ids(self) -> &'static [i64] {
         match self {
             RankTier::Gold => &[3],
@@ -133,12 +146,6 @@ impl RankBracket {
     const EMERALD_PLUS: u8 = 0b11100;
     const DIAMOND_PLUS: u8 = 0b11000;
     const EVERY: u8 = 0b11111;
-
-    pub const ALL_OPTS: [RankBracket; 3] = [
-        RankBracket::EmeraldPlus,
-        RankBracket::DiamondPlus,
-        RankBracket::All,
-    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -248,6 +255,8 @@ pub struct DDragonData {
     pub champ_key_by_id: HashMap<i64, String>,
     pub champ_title_by_id: HashMap<i64, String>,
     pub items_by_id: HashMap<i64, String>,
+    /// What each item costs in total. Zero for those that can't be bought.
+    pub item_gold: HashMap<i64, i64>,
     pub rune_trees: Vec<RuneTree>,
     pub spells_by_id: HashMap<i64, String>,
     pub spell_key_by_id: HashMap<i64, String>,
@@ -503,12 +512,26 @@ pub struct RecommendedBuild {
     pub shard_stats: Vec<Vec<Stat>>,
     /// Consumables bought with the starter item.
     pub consumables: Vec<Stat>,
-    /// First back and component purchases.
+    /// Worth buying on the first trip back.
     pub early: Vec<Stat>,
+    /// What to buy on the way to the first item, in order.
+    pub components: Vec<Stat>,
     pub path: Vec<SlotItems>,
 }
 
+impl BuildReport {
+    /// Whether there are numbers for any single choice.
+    pub fn has_tables(&self) -> bool {
+        !(self.slots.is_empty() && self.keystones.is_empty() && self.spells.is_empty())
+    }
+}
+
 impl RecommendedBuild {
+    /// The keystone and first two items, which tell one of a champion's builds from the others.
+    pub fn core(&self) -> [i64; 3] {
+        [self.keystone_id, self.first_item_id, self.second_item_id]
+    }
+
     pub fn slot(&self, slot: Slot) -> Option<&SlotItems> {
         self.path.iter().find(|s| s.slot == slot)
     }
@@ -518,7 +541,7 @@ impl RecommendedBuild {
     }
 }
 
-/// Data that needs a Coachless Pro session.
+/// Data that needs a Coachless Premium session.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pro<T> {
     Ready(T),
@@ -543,6 +566,9 @@ pub struct BuildReport {
     pub spell_duos: Vec<SpellDuo>,
     /// Every well-sampled option per slot across all of this champion's builds.
     pub slots: Vec<SlotItems>,
+    /// Best first. Only loaded when Coachless recommends no build, which would have named them.
+    pub keystones: Vec<Stat>,
+    pub spells: Vec<Stat>,
     /// Whether `slots` is limited to the `vs` matchup. `None` without a matchup.
     pub matchup: Option<Pro<()>>,
     pub skills: Pro<SkillOrder>,
@@ -585,15 +611,17 @@ pub fn normalize_name(s: &str) -> String {
         .collect()
 }
 
+/// Best first.
+const TIERS: [&str; 5] = ["S", "A", "B", "C", "D"];
+
 pub fn tier_label(tier: i64) -> String {
-    match tier {
-        0 => "S+".into(),
-        1 => "S".into(),
-        2 => "A".into(),
-        3 => "B".into(),
-        4 => "C".into(),
-        _ => "D".into(),
-    }
+    let worst = TIERS.len() - 1;
+    TIERS[usize::try_from(tier).map_or(worst, |t| t.min(worst))].into()
+}
+
+/// Where a tier stands, from 0 for the best.
+pub fn tier_place(label: &str) -> usize {
+    TIERS.iter().position(|t| *t == label).unwrap_or(TIERS.len())
 }
 
 pub fn shard_name(id: i64) -> Option<&'static str> {
@@ -877,13 +905,8 @@ mod tests {
 
     #[test]
     fn test_tier_and_shard_labels() {
-        assert_eq!(tier_label(0), "S+");
-        assert_eq!(tier_label(1), "S");
-        assert_eq!(tier_label(2), "A");
-        assert_eq!(tier_label(3), "B");
-        assert_eq!(tier_label(4), "C");
-        assert_eq!(tier_label(5), "D");
-        assert_eq!(tier_label(99), "D");
+        // The same letters coachless.gg gives the same numbers.
+        assert_eq!([0, 1, 2, 3, 4, 99].map(tier_label), ["S", "A", "B", "C", "D", "D"]);
 
         assert_eq!(shard_name(5001), Some("Health Scaling"));
         assert_eq!(shard_name(5005), Some("Attack Speed"));

@@ -312,7 +312,7 @@ pub fn team_tag(team: &str) -> &str {
 }
 
 /// Milliseconds since 1970 for `2026-11-14T19:53:19.8Z`, to the second. 0 when unreadable.
-fn epoch_ms(iso: &Value) -> i64 {
+pub fn epoch_ms(iso: &Value) -> i64 {
     let parse = |iso: &str| {
         let n = |from: usize, to: usize| iso.get(from..to)?.parse::<i64>().ok();
         let (year, month, day) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);

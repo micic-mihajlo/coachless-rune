@@ -6,14 +6,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rune::{Color, El, GridTrack, Icon, Key, KeyEvent, Latest, QuitCleanup, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el, row, text, text_input};
+use rune::{
+    Color, El, GridTrack, Key, KeyEvent, Latest, QuitCleanup, ScrollSpec, TextEdit, Transition, Tx,
+    Waker, col, el, row, text, text_input,
+};
 
-use super::chrome::{TITLEBAR_H, unlock_button};
-use super::parts::{Ctx, describe, ringed};
-use super::picker::dialog;
+use super::chrome::{TITLEBAR_H, filters_button, unlock_button};
+use super::parts::{Ctx, PAGE_TOP, describe};
+use super::picker::{self, dialog, dialog_near_top};
 use super::theme::{
-    Palette, button, empty_state, games, heading, icon_button, notice, palette, panel, pressable,
-    primary_button, quiet_button, ty, wpa, wpa_color,
+    CONTROL_H, Palette, STEP_SMALL, back_button, button, empty_state, games, games_color, games_signal, games_stat,
+    heading, icon_button, module, module_head, notice, page_head, panel, pressable, primary_button, quiet_button, tag,
+    tinted, tree_colors, ty, wpa, wpa_color, wpa_signal, wpa_stat,
 };
 use super::{Load, State, Tab, main_role, open_build_for, set_matchup, show_champion};
 use crate::api::{self, Query};
@@ -28,39 +32,16 @@ use crate::{scenes, shell};
 
 /// Edits are written as a draft this long after they are made.
 const DRAFT_SECONDS: f64 = 1.0;
-const CHOOSER_COLUMNS: usize = 8;
 const ROW_H: f32 = 64.0;
-
-static BACK: Icon = Icon {
-    name: "saved-back",
-    view: 24.0,
-    body: r#"<path d="M14.8 6.5L9.2 12L14.8 17.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static FORWARD: Icon = Icon {
-    name: "saved-forward",
-    view: 24.0,
-    body: r#"<path d="M9.2 6.5L14.8 12L9.2 17.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static PLUS: Icon = Icon {
-    name: "saved-plus",
-    view: 24.0,
-    body: r#"<path d="M12 5.5V18.5M5.5 12H18.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-static COPY: Icon = Icon {
-    name: "saved-copy",
-    view: 24.0,
-    body: r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M15.5 5.2A1.8 1.8 0 0 0 13.9 4.5H6.5A2 2 0 0 0 4.5 6.5V13.9A1.8 1.8 0 0 0 5.2 15.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
-};
-static TRASH: Icon = Icon {
-    name: "saved-trash",
-    view: 24.0,
-    body: r#"<path d="M5 7H19M9.5 7V4.8H14.5V7M7 7L7.8 19.2H16.2L17 7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-static CHART: Icon = Icon {
-    name: "saved-chart",
-    view: 24.0,
-    body: r#"<path d="M5.5 19V13M12 19V5M18.5 19V9.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
-};
+const ROW_PAD: f32 = 16.0;
+const RUNES_W: f32 = 268.0;
+/// Keystones, the other runes, and stat shards.
+const KEYSTONE: f32 = 40.0;
+const RUNE: f32 = 34.0;
+const SHARD: f32 = 26.0;
+/// Around a picked rune: a gap, then the ring.
+const RING_GAP: f32 = 2.0;
+const RING: f32 = 1.5;
 
 /// The file on disk.
 #[derive(Default)]
@@ -169,7 +150,7 @@ impl Editor {
         }
         // First buys come with each recommended build, so keep the largest sample of each item.
         let mut out: Vec<&Stat> = Vec::new();
-        for stat in report.builds.iter().flat_map(|b| &b.early).filter(|s| s.wpa.is_some()) {
+        for stat in report.builds.iter().flat_map(|b| b.early.iter().chain(&b.components)).filter(|s| s.wpa.is_some()) {
             match out.iter_mut().find(|s| s.id == stat.id) {
                 Some(known) if known.games < stat.games => *known = stat,
                 Some(_) => {}
@@ -405,7 +386,7 @@ fn load_stats(s: &mut State) {
     e.loading = true;
     e.error = None;
     s.saved.stats.request((dd, query, s.account.clone()), |(dd, query, auth)| {
-        api::fetch_builds(&dd, &query, &auth)
+        api::fetch_builds(&dd, &query, &auth, true)
     });
 }
 
@@ -758,25 +739,21 @@ fn title(dd: Option<&DDragonData>, b: &SavedBuild) -> String {
     if parts.is_empty() { format!("{} build", b.champion.name) } else { parts.join(", ") }
 }
 
-/// Fills the window and scrolls inside it, so dialogs and the editor's bar stay put.
+/// Fills the window and scrolls inside it, so the editor's bar stays put.
 pub fn view(c: &Ctx) -> El {
     let saved = &c.s.saved;
-    let mut root = el().key("saved").w_full().h(c.h);
-    root = match &saved.editor {
-        Some(e) => {
-            let key = &e.build.champion.key;
-            let tint = c.s.assets.champion_centered_splash(key).and_then(|_| c.s.assets.tint(key));
-            editor(&Ctx { s: c.s, p: palette(tint), w: c.w, h: c.h }, e, root)
-        }
+    let root = el().key("saved").w_full().h(c.h);
+    match &saved.editor {
+        Some(e) => editor(c, e, root),
         None => root.child(scroller("saved-list", c.page(list(c))).h_full()),
-    };
-    if let Some(chooser) = &saved.chooser {
-        root = root.child(chooser_dialog(c, chooser));
     }
-    if saved.leaving {
-        root = root.child(leave_dialog(c));
-    }
-    root
+}
+
+/// The page's own dialogs, which go over the whole window.
+pub fn dialogs(c: &Ctx) -> impl Iterator<Item = El> {
+    let saved = &c.s.saved;
+    let chooser = saved.chooser.as_ref().map(|chooser| chooser_dialog(c, chooser));
+    chooser.into_iter().chain(saved.leaving.then(|| leave_dialog(c)))
 }
 
 fn scroller(key: &str, content: El) -> El {
@@ -788,21 +765,22 @@ fn scroller(key: &str, content: El) -> El {
         .transition(Transition::none())
 }
 
-fn search_box(field: El, p: &Palette) -> El {
+fn search_box(field: El, ground: Color, p: &Palette) -> El {
     row()
-        .h(36.0)
-        .px(12.0)
-        .gap(8.0)
+        .h(CONTROL_H)
+        .px(14.0)
+        .gap(10.0)
         .items_center()
-        .radius(10.0)
-        .fill(Color::srgba(0xFFFFFF0D))
-        .child(ui_icon_el(&icons::SEARCH, 14.0, p.muted))
+        .radius(12.0)
+        .fill(ground)
+        .border(1.0, p.line)
+        .child(ui_icon_el(&icons::SEARCH, 16.0, p.faint))
         .child(field.color(p.text).grow(1.0).shrink())
 }
 
 fn list(c: &Ctx) -> El {
     let (s, p) = (c.s, &c.p);
-    let page = col().w_full().pt(TITLEBAR_H + 36.0).pb(48.0).gap(16.0);
+    let page = col().w_full().pt(PAGE_TOP).pb(48.0).gap(20.0);
     match &s.saved.shelf {
         // The file opens in a blink, so a loading message would only flash.
         Shelf::Unopened | Shelf::Loading => return page,
@@ -813,14 +791,17 @@ fn list(c: &Ctx) -> El {
         Shelf::Ready => {}
     }
     let library = &s.saved.library;
-    let page = page.child(list_header(c)).children(notices(c));
+    let page = page
+        .child(page_head("My builds", "Builds you saved or made yourself, ready to import to League.", p))
+        .children(list_controls(c))
+        .children(notices(c));
     let groups = groups(s);
     let body = if !groups.is_empty() {
-        col().key("groups").w_full().gap(14.0).children(groups.values().map(|builds| group(c, builds)))
+        col().key("groups").w_full().gap(16.0).children(groups.values().map(|builds| group(c, builds)))
     } else if library.live().next().is_some() {
         empty_state("No saved build matches", "Search by champion, role, name or note.", None, p)
     } else {
-        let new = primary_button("saved-first", Some(&PLUS), "New build", p, |s: &mut State| {
+        let new = primary_button("saved-first", Some(&icons::PLUS), "New build", p, |s: &mut State| {
             open_chooser(s, Purpose::NewBuild);
         });
         let body = "Press Save on any champion's build, or make one of your own.";
@@ -835,9 +816,10 @@ fn list(c: &Ctx) -> El {
     page.child(body).children(deleted_section(c))
 }
 
-fn list_header(c: &Ctx) -> El {
+/// Search and what adds builds. Nothing while there is neither a build to find nor an account.
+fn list_controls(c: &Ctx) -> Option<El> {
     let (s, p) = (c.s, &c.p);
-    let field = text_input(&s.saved.search, ty::LABEL)
+    let field = text_input(&s.saved.search, ty::BODY)
         .key("saved-search")
         .label("Search your builds")
         .placeholder("Search your builds", p.faint)
@@ -846,24 +828,28 @@ fn list_header(c: &Ctx) -> El {
     let has_builds = s.saved.library.live().next().is_some();
     let fetch = s.account.email().is_some().then(|| {
         let label = if s.saved.fetching { "Importing" } else { "Import from Coachless" };
-        button("saved-account", None, label, p, fetch_account).shrink_by(0.0).disabled(s.saved.fetching)
+        button("saved-account", None, label, p, fetch_account).h(CONTROL_H).disabled(s.saved.fetching)
     });
+    if !has_builds && fetch.is_none() {
+        return None;
+    }
     let new = has_builds.then(|| {
-        primary_button("saved-new", Some(&PLUS), "New build", p, |s: &mut State| {
+        primary_button("saved-new", Some(&icons::PLUS), "New build", p, |s: &mut State| {
             open_chooser(s, Purpose::NewBuild);
         })
-        .shrink_by(0.0)
+        .h(CONTROL_H)
     });
-    row()
-        .key("saved-header")
-        .w_full()
-        .items_center()
-        .gap(10.0)
-        .child(text("My builds").font(ty::TITLE).color(p.text))
-        .child(el().grow(1.0))
-        .children(has_builds.then(|| search_box(field, p).w(220.0)))
-        .children(fetch)
-        .children(new)
+    Some(
+        row()
+            .key("saved-header")
+            .w_full()
+            .items_center()
+            .gap(12.0)
+            .children(has_builds.then(|| search_box(field, p.panel, p).w(280.0)))
+            .child(el().grow(1.0))
+            .children(fetch)
+            .children(new),
+    )
 }
 
 fn notices(c: &Ctx) -> Vec<El> {
@@ -921,38 +907,42 @@ fn matches(dd: Option<&DDragonData>, b: &SavedBuild, query: &str) -> bool {
 }
 
 fn group(c: &Ctx, builds: &[&SavedBuild]) -> El {
+    const HEAD_H: f32 = 64.0;
     let p = &c.p;
     let Some(champion) = builds.first().map(|b| &b.champion) else {
         return el();
     };
-    let art_h = (36.0 + ROW_H * builds.len() as f32).clamp(112.0, 210.0);
-    let art = c
-        .loading_art(&champion.key, &champion.name, if c.compact() { 88.0 } else { 108.0 }, art_h, 14.0)
-        .shrink_by(0.0);
     let live = builds.iter().filter(|b| b.deleted.is_none()).count();
-    let head = row()
-        .h(32.0)
-        .px(10.0)
-        .gap(9.0)
-        .items_center()
-        .child(heading(&champion.name, p))
-        .children((live > 1).then(|| text(count(live)).font(ty::LABEL).color(p.faint)));
+    let head = el()
+        .w_full()
+        .h(HEAD_H)
+        .child(c.hero_art(&champion.key, c.content_w() * 0.36, HEAD_H))
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .px(ROW_PAD)
+                .gap(12.0)
+                .items_center()
+                .child(c.portrait(&champion.key, &champion.name, 40.0))
+                .child(heading(&champion.name, p))
+                .children((live > 1).then(|| text(count(live)).font(ty::SMALL).color(p.faint))),
+        );
     let rows = builds
         .iter()
-        .map(|b| if b.deleted.is_some() { deleted_row(c, b) } else { build_row(c, b) });
-    panel(p).key(format!("group-{}", champion.id)).padding(14.0).child(
-        row()
-            .w_full()
-            .items_start()
-            .gap(if c.compact() { 10.0 } else { 14.0 })
-            .child(art)
-            .child(col().grow(1.0).min_w(0.0).gap(2.0).child(head).children(rows)),
-    )
+        .map(|b| if b.deleted.is_some() { deleted_row(c, b) } else { build_row(c, b) })
+        .map(|row| row.border_sides([1.0, 0.0, 0.0, 0.0], p.rule));
+    panel(p)
+        .key(format!("group-{}", champion.id))
+        .padding(0.0)
+        .clip_rounded(18.0)
+        .child(head)
+        .children(rows)
 }
 
-/// An empty square where an item, rune or spell will go.
-fn blank(size: f32, radius: f32) -> El {
-    el().size(size, size).shrink_by(0.0).radius(radius).fill(Color::srgba(0xFFFFFF0A))
+/// An empty place for an item, rune or spell.
+fn blank(size: f32, radius: f32, p: &Palette) -> El {
+    el().size(size, size).shrink_by(0.0).radius(radius).fill(p.raised)
 }
 
 fn item_or_blank(c: &Ctx, id: Option<i64>, size: f32) -> El {
@@ -962,14 +952,14 @@ fn item_or_blank(c: &Ctx, id: Option<i64>, size: f32) -> El {
             c.item(id, &name, size).help(name)
         }
         (Some(id), None) => c.item(id, "", size),
-        (None, _) => blank(size, size * 0.24),
+        (None, _) => blank(size, 8.0, &c.p),
     }
 }
 
 fn spell_or_blank(c: &Ctx, id: Option<i64>, size: f32) -> El {
     match (id, &c.s.dd) {
         (Some(id), Some(dd)) => c.spell(&dd.spell_key(id), &dd.spell_name(id), size),
-        _ => blank(size, size * 0.24),
+        _ => blank(size, 8.0, &c.p),
     }
 }
 
@@ -989,32 +979,32 @@ fn build_row(c: &Ctx, b: &SavedBuild) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(3.0)
+        .gap(4.0)
         .child(text(&name).font(ty::BODY_STRONG).color(p.text).truncate().help_when_truncated(&name))
         .child(
             row()
                 .w_full()
                 .gap(6.0)
                 .items_center()
-                .child(role_icon_el(b.role, 12.0, p.faint).shrink_by(0.0))
-                .child(text(&about).font(ty::LABEL).color(p.muted).truncate().help_when_truncated(&about).shrink()),
+                .child(role_icon_el(b.role, 13.0, p.faint).shrink_by(0.0))
+                .child(text(&about).font(ty::SMALL).color(p.faint).truncate().help_when_truncated(&about).shrink()),
         );
 
     let keystone = match (dd, b.runes.main[0]) {
         (Some(dd), Some(id)) => {
             let name = dd.rune_name(id);
-            c.rune(&dd.rune_icon(id), &name, 32.0).help(name)
+            c.rune(&dd.rune_icon(id), &name, 34.0).help(name)
         }
-        _ => blank(32.0, 16.0),
+        _ => blank(34.0, 17.0, p),
     };
     let secondary = match dd.and_then(|dd| dd.tree(b.runes.secondary?)) {
         Some(tree) => c.rune(&tree.icon, &tree.name, 18.0).help(&tree.name),
-        None => blank(18.0, 9.0),
+        None => blank(18.0, 9.0, p),
     };
-    let size = if small { 25.0 } else { 28.0 };
+    let size = if small { 27.0 } else { 34.0 };
     let icons_row = |gap: f32| row().gap(gap).items_center().shrink_by(0.0);
-    let runes = icons_row(5.0).child(keystone).child(secondary);
-    let spells = icons_row(3.0).children(b.spells.map(|id| spell_or_blank(c, id, 23.0)));
+    let runes = icons_row(6.0).child(keystone).child(secondary);
+    let spells = icons_row(3.0).children(b.spells.map(|id| spell_or_blank(c, id, if small { 24.0 } else { 28.0 })));
     let items = icons_row(3.0)
         .child(item_or_blank(c, b.starter, size))
         .child(el().w(4.0))
@@ -1028,11 +1018,13 @@ fn build_row(c: &Ctx, b: &SavedBuild) -> El {
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .h(ROW_H - 6.0)
-            .px(10.0)
+            .h(ROW_H - 12.0)
+            // Its padding hangs outside, so names line up with the champion above.
+            .ml(-8.0)
+            .px(8.0)
             .gap(if small { 14.0 } else { 20.0 })
             .items_center()
-            .radius(12.0),
+            .radius(8.0),
         p,
         move |s: &mut State| edit_saved(s, id),
     )
@@ -1044,26 +1036,29 @@ fn build_row(c: &Ctx, b: &SavedBuild) -> El {
     .child(items);
 
     let busy = s.saved.importing.is_some() || s.importing;
-    let send = move |s: &mut State| import_saved(s, id);
-    let import = if small {
-        icon_button(&format!("send-{id}"), &icons::DOWNLOAD, "Import to League", p, send)
-    } else {
-        let label = if s.saved.importing == Some(id) { "Importing" } else { "Import to League" };
-        button(&format!("send-{id}"), Some(&icons::DOWNLOAD), label, p, send).shrink_by(0.0)
+    let label = match (s.saved.importing == Some(id), small) {
+        (true, _) => "Importing",
+        (false, true) => "Import",
+        (false, false) => "Import to League",
     };
+    let import = button(&format!("send-{id}"), Some(&icons::DOWNLOAD), label, p, move |s: &mut State| import_saved(s, id))
+        .label("Import to League")
+        .disabled(busy);
     let actions = row()
         .gap(2.0)
         .items_center()
         .shrink_by(0.0)
-        .child(import.disabled(busy))
-        .child(icon_button(&format!("live-{id}"), &CHART, "Open live stats", p, move |s: &mut State| open_live(s, id)))
-        .child(icon_button(&format!("copy-{id}"), &COPY, "Duplicate", p, move |s: &mut State| duplicate(s, id)))
-        .child(icon_button(&format!("delete-{id}"), &TRASH, "Delete", p, move |s: &mut State| delete(s, id)));
+        .child(import.mr(6.0))
+        .child(icon_button(&format!("live-{id}"), &icons::CHART, "Open live stats", p, move |s: &mut State| open_live(s, id)))
+        .child(icon_button(&format!("copy-{id}"), &icons::COPY, "Duplicate", p, move |s: &mut State| duplicate(s, id)))
+        .child(icon_button(&format!("delete-{id}"), &icons::TRASH, "Delete", p, move |s: &mut State| delete(s, id)));
     row()
         .key(format!("saved-row-{id}"))
         .w_full()
         .h(ROW_H)
-        .gap(8.0)
+        .pl(ROW_PAD)
+        .pr(ROW_PAD - 6.0)
+        .gap(12.0)
         .items_center()
         .transition(Transition::none())
         .child(main)
@@ -1077,7 +1072,7 @@ fn deleted_row(c: &Ctx, b: &SavedBuild) -> El {
         .key(format!("deleted-row-{id}"))
         .w_full()
         .h(ROW_H)
-        .px(10.0)
+        .px(ROW_PAD)
         .gap(10.0)
         .items_center()
         .transition(Transition::none())
@@ -1144,23 +1139,50 @@ fn editor(c: &Ctx, e: &Editor, root: El) -> El {
     let bar = row()
         .key("editor-bar")
         .w_full()
-        .h(56.0)
-        .gap(12.0)
+        .h(52.0)
+        .gap(16.0)
         .items_center()
-        .child(button("editor-back", Some(&BACK), "My builds", p, leave).shrink_by(0.0))
+        // It sits at the top of a column by itself, but in the middle of this bar.
+        .child(el().child(back_button("editor-back", "My builds", p, leave)))
         .child(el().grow(1.0))
-        .children(changes.then(|| text("Unsaved changes").font(ty::LABEL).color(p.muted)))
-        .child(primary_button("editor-done", Some(&icons::CHECK), "Done", p, finish).shrink_by(0.0));
+        .children(changes.then(|| text("Unsaved changes").font(ty::LABEL).color(p.faint)))
+        .child(primary_button("editor-done", Some(&icons::CHECK), "Done", p, finish));
+    let page = &e.build.runes;
+    let status = match page.remaining() {
+        0 => "Ready to import".into(),
+        n => format!("{n} left to pick"),
+    };
+    let half = |title: &str, note: &str| {
+        col().min_w(0.0).gap(14.0).child(
+            row()
+                .gap(12.0)
+                .items_baseline()
+                .child(heading(title, p))
+                .child(text(note).font(ty::SMALL).color(p.faint)),
+        )
+    };
     let columns = el()
         .key("editor-columns")
         .w_full()
-        .grid_columns(&[GridTrack::minmax(GridTrack::fixed(0.0), GridTrack::fr(1.0)), GridTrack::fixed(360.0)])
+        .grid_columns(&[GridTrack::minmax(GridTrack::fixed(0.0), GridTrack::fr(1.0)), GridTrack::fixed(RUNES_W)])
         .gap(16.0)
         .items_start()
-        .child(col().gap(16.0).child(items_panel(c, e)).child(spells_panel(c, e)))
-        .child(runes_panel(c, &e.build.runes));
-    let content = col().w_full().pt(20.0).pb(48.0).gap(24.0).child(identity(c, e)).child(columns);
-    root.child(c.splash(&e.build.champion.key, 380.0, 0.5)).child(
+        .child(
+            half("Items", "Buy left to right")
+                .child(items_module(c, e))
+                .child(finder(c, e))
+                .child(spells_module(c, e)),
+        )
+        .child(half("Runes", &status).children(rune_modules(c, page)));
+    let content = col()
+        .w_full()
+        .pt(8.0)
+        .pb(48.0)
+        .gap(20.0)
+        .child(identity(c, e))
+        .child(context_controls(c, &e.build))
+        .child(columns);
+    root.child(
         col()
             .w_full()
             .h_full()
@@ -1175,7 +1197,9 @@ fn editor(c: &Ctx, e: &Editor, root: El) -> El {
     )
 }
 
+/// Whose build this is, over their splash art: the portrait, and a name and note to write in.
 fn identity(c: &Ctx, e: &Editor) -> El {
+    const H: f32 = 132.0;
     let (s, p, b) = (c.s, &c.p, &e.build);
     let unnamed = SavedBuild { name: String::new(), ..b.clone() };
     let name = text_input(&e.name, ty::TITLE)
@@ -1196,55 +1220,61 @@ fn identity(c: &Ctx, e: &Editor) -> El {
         .color(p.text)
         .w_full()
         .on_edit_opt(note_field);
-    let portrait = pressable(el().key("editor-champion").radius(20.0).shrink_by(0.0), p, |s: &mut State| {
+    let portrait = pressable(el().key("editor-champion").radius(8.0).shrink_by(0.0), p, |s: &mut State| {
         open_chooser(s, Purpose::Champion);
     })
     .label(format!("{}. Change champion", b.champion.name))
     .help("Change champion")
-    .child(c.portrait(&b.champion.key, &b.champion.name, 84.0));
-    row()
+    .child(c.portrait(&b.champion.key, &b.champion.name, 76.0));
+    panel(p)
         .key("identity")
+        .h(H)
+        .padding(0.0)
+        .clip_rounded(18.0)
+        .child(c.hero_art(&b.champion.key, c.content_w() * 0.6, H))
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .px(28.0)
+                .gap(20.0)
+                .items_center()
+                .child(portrait)
+                .child(col().grow(1.0).shrink().min_w(0.0).max_w(520.0).gap(4.0).child(name).child(note)),
+        )
+}
+
+/// Who the numbers in the editor are about.
+fn context_controls(c: &Ctx, b: &SavedBuild) -> El {
+    row()
+        .key("editor-context")
         .w_full()
-        .gap(20.0)
+        .gap(12.0)
         .items_center()
-        .child(portrait)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .max_w(560.0)
-                .gap(2.0)
-                .child(name)
-                .child(note),
-        )
+        .child(c.role_control("editor-role", &Role::ALL_PLAYABLE, b.role, set_build_role))
+        .child(matchup(c, b))
         .child(el().grow(1.0))
-        .child(
-            col()
-                .items_end()
-                .gap(8.0)
-                .shrink_by(0.0)
-                .child(c.role_control("editor-role", &Role::ALL_PLAYABLE, b.role, set_build_role))
-                .child(matchup(c, b)),
-        )
+        .child(filters_button(c))
 }
 
 fn matchup(c: &Ctx, b: &SavedBuild) -> El {
     let p = &c.p;
     let mut chip = row()
         .key("editor-matchup")
-        .h(36.0)
-        .px(if b.matchup.is_some() { 6.0 } else { 12.0 })
-        .gap(8.0)
+        .h(CONTROL_H)
+        .pl(if b.matchup.is_some() { 7.0 } else { 14.0 })
+        .pr(14.0)
+        .gap(10.0)
         .items_center()
-        .radius(11.0)
-        .fill(Color::srgba(0xFFFFFF0D));
+        .radius(12.0)
+        .fill(p.panel)
+        .border(1.0, p.line);
     chip = match &b.matchup {
         Some(vs) => chip
-            .child(c.portrait(&vs.key, &vs.name, 26.0))
-            .child(el().pr(6.0).child(text(format!("vs {}", vs.name)).font(ty::LABEL_STRONG).color(p.text))),
+            .child(c.portrait(&vs.key, &vs.name, 28.0))
+            .child(text(format!("vs {}", vs.name)).font(ty::LABEL_STRONG).color(p.text)),
         None => chip
-            .child(ui_icon_el(&icons::SWORDS, 14.0, p.muted))
+            .child(ui_icon_el(&icons::SWORDS, 16.0, p.muted))
             .child(text("Add matchup").font(ty::LABEL_STRONG).color(p.muted)),
     };
     row()
@@ -1261,63 +1291,88 @@ fn matchup(c: &Ctx, b: &SavedBuild) -> El {
 /// Payload of an item dragged to another position.
 struct DraggedItem(usize);
 
-fn items_panel(c: &Ctx, e: &Editor) -> El {
+fn items_module(c: &Ctx, e: &Editor) -> El {
     let (p, b) = (&c.p, &e.build);
-    let mut actions = row().h(32.0).gap(2.0).items_center();
+    let mut actions = row().gap(2.0).items_center();
     if b.at(e.target).is_some() {
         if let Place::Item(i) = e.target {
             let last = b.items.len() - 1;
             actions = actions
                 .children((i > 0).then(|| {
-                    icon_button("item-earlier", &BACK, "Buy earlier", p, move |s: &mut State| move_item(s, i, i - 1))
+                    icon_button("item-earlier", &icons::ARROW_LEFT, "Buy earlier", p, move |s: &mut State| {
+                        move_item(s, i, i - 1);
+                    })
                 }))
                 .children((i < last).then(|| {
-                    icon_button("item-later", &FORWARD, "Buy later", p, move |s: &mut State| move_item(s, i, i + 1))
+                    icon_button("item-later", &icons::ARROW_RIGHT, "Buy later", p, move |s: &mut State| {
+                        move_item(s, i, i + 1);
+                    })
                 }));
         }
-        actions = actions.child(icon_button("item-remove", &TRASH, "Remove item", p, clear_target));
+        actions = actions.child(icon_button("item-remove", &icons::TRASH, "Remove item", p, clear_target));
     }
-    panel(p)
-        .gap(14.0)
-        .child(row().w_full().items_center().justify_between().child(heading("Items", p)).child(actions))
-        .child(
-            el().w_full()
-                .equal_columns(Place::ORDER.len())
-                .children(Place::ORDER.iter().map(|&place| item_tile(c, e, place))),
-        )
-        .child(el().w_full().h(1.0).fill(p.line))
-        .child(finder(c, e))
+    module(
+        module_head("Build order", "Drag an item to move it", Some(actions), p),
+        el().w_full()
+            .px(8.0)
+            .pt(14.0)
+            .pb(12.0)
+            .equal_columns(Place::ORDER.len())
+            .children(Place::ORDER.iter().map(|&place| item_tile(c, e, place))),
+        p,
+    )
 }
 
 fn item_tile(c: &Ctx, e: &Editor, place: Place) -> El {
-    const SIZE: f32 = 42.0;
+    const SIZE: f32 = 40.0;
     let p = &c.p;
     let id = e.build.at(place);
     let on = e.target == place;
     let icon = match id {
         Some(_) => item_or_blank(c, id, SIZE),
-        None => blank(SIZE, SIZE * 0.24).center().child(ui_icon_el(&PLUS, 14.0, p.faint)),
+        None => blank(SIZE, 8.0, p).center().child(ui_icon_el(&icons::PLUS, 14.0, p.faint)),
     };
     let stat = e.stat(place);
     let icon = match stat {
         Some(stat) => icon.help(describe(stat)),
         None => icon,
     };
+    // The site rings what is recommended in teal. Here it is the place being filled.
+    let frame = el().size(SIZE, SIZE).shrink_by(0.0).radius(8.0).child(icon);
+    let frame = if on { frame.outline(1.5, 1.0, p.good) } else { frame.outline(1.0, 0.0, p.outline) };
     let name = id.zip(c.s.dd.as_ref()).map_or_else(|| "empty".into(), |(id, dd)| dd.item_name(id));
     let mut tile = pressable(
-        col().key(format!("place-{}", place.label())).w_full().min_w(0.0).py(6.0).gap(5.0).items_center().radius(12.0),
+        col()
+            .key(format!("place-{}", place.label()))
+            .w_full()
+            .min_w(0.0)
+            .py(8.0)
+            .gap(10.0)
+            .items_center()
+            .radius(8.0),
         p,
         move |s: &mut State| aim(s, place),
     )
     .checked(on)
     .label(format!("{}, {name}", place.label()))
-    .child(text(place.label()).font(ty::SMALL).color(if on { p.text } else { p.muted }).truncate())
-    .child(ringed(icon, SIZE, SIZE * 0.24, if on { p.tint } else { Color::TRANSPARENT }))
+    .child(tag(place.label(), if on { p.text } else { p.faint }))
+    .child(frame)
     .child(
         // Always the same height, so tiles don't move when numbers arrive.
-        el().h(16.0)
-            .center()
-            .children(stat.map(|s| text(wpa(s.wpa)).font(ty::NUM_SMALL).color(wpa_color(s.wpa, p)))),
+        col().h(50.0).gap(6.0).items_center().children(stat.map(|stat| {
+            let under = |number: El, signal: El| col().items_center().gap(3.0).child(number).child(signal);
+            col()
+                .gap(6.0)
+                .items_center()
+                .child(under(
+                    text(wpa(stat.wpa)).font(ty::NUM_SMALL).color(wpa_color(stat.wpa, p)),
+                    wpa_signal(stat.wpa, STEP_SMALL, p),
+                ))
+                .child(under(
+                    text(games(stat.games)).font(ty::NUM_SMALL).color(games_color(stat.games, p)),
+                    games_signal(stat.games, STEP_SMALL, p),
+                ))
+        })),
     );
     if let Place::Item(to) = place {
         tile = tile.on_payload_drop_as(move |s: &mut State, dragged: &DraggedItem, _, _| {
@@ -1357,9 +1412,12 @@ fn offers<'a>(s: &'a State, e: &'a Editor) -> Vec<Offer<'a>> {
     out
 }
 
+/// The width of a column of numbers beside the offers.
+const STAT_W: f32 = 52.0;
+
 fn finder(c: &Ctx, e: &Editor) -> El {
     let (s, p) = (c.s, &c.p);
-    let field = text_input(&e.search, ty::LABEL)
+    let field = text_input(&e.search, ty::BODY)
         .key("item-search")
         .label("Search items")
         .placeholder("Search items", p.faint)
@@ -1394,60 +1452,49 @@ fn finder(c: &Ctx, e: &Editor) -> El {
         };
         el().w_full().h(80.0).center().child(text(message).font(ty::BODY).color(p.muted))
     } else {
-        el().w_full().equal_columns(columns).gaps(0.0, 16.0).children(
-            offers.iter().take(7 * columns).enumerate().map(|(i, offer)| offer_row(c, offer, searching && i == 0)),
-        )
+        let label = |label: &str| text(label).font(ty::SMALL).color(p.muted);
+        let labels = (0..columns).map(|_| {
+            offer_grid()
+                .h(30.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.rule)
+                .child(label("Item"))
+                .child(row().w_full().justify_end().child(label("WPA").help(
+                    "Win probability added: how many percentage points an item adds to your chance of winning",
+                )))
+                .child(row().w_full().justify_end().child(label("Games")))
+        });
+        let rows = offers.iter().take(7 * columns).enumerate().map(|(i, offer)| {
+            let row = offer_row(c, offer, searching && i == 0);
+            if i < columns { row } else { row.border_sides([1.0, 0.0, 0.0, 0.0], p.rule) }
+        });
+        el().w_full().equal_columns(columns).gaps(0.0, 24.0).children(labels.chain(rows))
+    };
+    let line = |key: &str, message: &str, action: El| {
+        row()
+            .key(key)
+            .w_full()
+            .gap(12.0)
+            .items_center()
+            .justify_between()
+            .child(text(message).font(ty::BODY).color(p.muted).wrap().shrink())
+            .child(action)
     };
     let failed = e.error.as_ref().or(s.saved.shop_error.as_ref()).map(|why| {
-        let retry = button("editor-retry", Some(&icons::REFRESH), "Try again", p, load_stats).shrink_by(0.0);
-        row()
-            .key("editor-error")
-            .w_full()
-            .gap(12.0)
-            .items_center()
-            .justify_between()
-            .child(text(why).font(ty::BODY).color(p.muted).wrap().shrink())
-            .child(retry)
+        line("editor-error", why, button("editor-retry", Some(&icons::REFRESH), "Try again", p, load_stats))
     });
     let locked = matches!(e.report.as_ref().and_then(|r| r.matchup.as_ref()), Some(Pro::Locked)).then(|| {
-        row()
-            .key("editor-locked")
-            .w_full()
-            .gap(12.0)
-            .items_center()
-            .justify_between()
-            .child(
-                text("Matchup numbers need Coachless Pro. These are against everyone.")
-                    .font(ty::LABEL)
-                    .color(p.muted)
-                    .wrap()
-                    .shrink(),
-            )
-            .child(unlock_button(c, "editor-unlock").shrink_by(0.0))
+        let message = "Matchup numbers need Coachless Premium. These are against everyone.";
+        line("editor-locked", message, unlock_button(c, "editor-unlock"))
     });
-    col()
+    let body = col()
         .w_full()
+        .padding(12.0)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_center()
-                .child(search_box(field, p).w(220.0).shrink_by(0.0))
-                .child(
-                    text(context(s, e))
-                        .font(ty::LABEL)
-                        .color(p.muted)
-                        .truncate()
-                        .help_when_truncated(context(s, e))
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(text("WPA, games").font(ty::LABEL).color(p.faint).help("Win probability added, and the games it comes from").shrink_by(0.0)),
-        )
+        .child(search_box(field, p.bg, p).w_full())
         .children(locked)
         .children(failed)
-        .child(results)
+        .child(results);
+    module(module_head(e.target.label(), &context(s, e), None, p), body, p)
 }
 
 /// Exactly which games the numbers come from.
@@ -1468,54 +1515,39 @@ fn context(s: &State, e: &Editor) -> String {
     )
 }
 
-fn offer_row(c: &Ctx, offer: &Offer, first: bool) -> El {
-    let (p, id) = (&c.p, offer.id);
-    let value = offer.stat.and_then(|s| s.wpa);
-    let sample = offer.stat.map(|s| games(s.games)).unwrap_or_default();
-    pressable(
-        row()
-            .key(format!("offer-{id}"))
-            .w_full()
-            .min_w(0.0)
-            .h(40.0)
-            .px(8.0)
-            .gap(10.0)
-            .items_center()
-            .radius(10.0)
-            .fill(if first { Color::srgba(0xFFFFFF12) } else { Color::TRANSPARENT }),
-        p,
-        move |s: &mut State| add_item(s, id),
-    )
-    .press_scale(1.0)
-    .label(format!("Add {}", offer.name))
-    .transition(Transition::none())
-    .child(c.item(id, offer.name, 28.0))
-    .child(
-        text(offer.name)
-            .font(ty::LABEL)
-            .color(p.text)
-            .truncate()
-            .help_when_truncated(offer.name)
-            .grow(1.0)
-            .shrink(),
-    )
-    .child(
-        row()
-            .w(42.0)
-            .shrink_by(0.0)
-            .justify_end()
-            .child(text(wpa(value)).font(ty::NUM).color(wpa_color(value, p))),
-    )
-    .child(
-        row()
-            .w(38.0)
-            .shrink_by(0.0)
-            .justify_end()
-            .child(text(sample).font(ty::NUM_SMALL).color(p.faint)),
-    )
+/// An item's name, its WPA and its games.
+fn offer_grid() -> El {
+    el().w_full()
+        .min_w(0.0)
+        .px(4.0)
+        .grid_columns(&[GridTrack::minmax(GridTrack::fixed(0.0), GridTrack::fr(1.0)), GridTrack::fixed(STAT_W), GridTrack::fixed(STAT_W)])
+        .gap(12.0)
+        .items_center()
 }
 
-fn spells_panel(c: &Ctx, e: &Editor) -> El {
+fn offer_row(c: &Ctx, offer: &Offer, first: bool) -> El {
+    let (p, id) = (&c.p, offer.id);
+    let value = |stat: Option<El>| row().w_full().justify_end().children(stat);
+    let name = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .items_center()
+        .child(c.item(id, offer.name, 34.0))
+        .child(text(offer.name).font(ty::BODY).color(p.text).truncate().help_when_truncated(offer.name).shrink());
+    // Lights the match Return would add.
+    let ground = if first { p.raised } else { Color::TRANSPARENT };
+    pressable(offer_grid().key(format!("offer-{id}")).h(52.0).fill(ground), p, move |s: &mut State| add_item(s, id))
+        .press_scale(1.0)
+        .label(format!("Add {}", offer.name))
+        .transition(Transition::none())
+        .child(name)
+        .child(value(Some(wpa_stat(offer.stat.and_then(|s| s.wpa), p))))
+        .child(value(offer.stat.map(|s| games_stat(s.games, p))))
+}
+
+fn spells_module(c: &Ctx, e: &Editor) -> El {
+    const SIZE: f32 = 34.0;
     let (s, p) = (c.s, &c.p);
     let picked = e.build.spells;
     let full = picked.iter().all(Option::is_some);
@@ -1528,116 +1560,134 @@ fn spells_panel(c: &Ctx, e: &Editor) -> El {
         SPELLS.map(|id| {
             let name = dd.spell_name(id);
             let on = picked.contains(&Some(id));
-            let icon = c.spell(&dd.spell_key(id), &name, 28.0);
-            pressable(el().key(format!("spell-{id}")).size(34.0, 34.0).radius(10.0).center(), p, move |s: &mut State| {
+            // Once both are chosen, the rest step back.
+            let spare = full && !on;
+            let icon = c.greyed(if spare { 80 } else { 0 }).spell(&dd.spell_key(id), &name, SIZE);
+            let tile = pressable(el().key(format!("spell-{id}")).size(SIZE, SIZE).radius(8.0), p, move |s: &mut State| {
                 if let Some(e) = &mut s.saved.editor {
                     e.build.toggle_spell(id);
                 }
             })
             .checked(on)
-            .label(name)
-            .border(1.5, if on { p.tint } else { Color::TRANSPARENT })
-            .child(icon.opacity(if on || !full { 1.0 } else { 0.5 }))
+            .label(name);
+            let tile = if on { tile.outline(1.5, 1.0, p.good) } else { tile };
+            tile.child(icon.opacity(if spare { 0.5 } else { 1.0 }))
         })
     });
-    panel(p)
-        .gap(14.0)
+    let stats = result.map(|duo| row().gap(16.0).items_center().child(wpa_stat(duo.wpa, p)).child(games_stat(duo.games, p)));
+    let body = row()
+        .w_full()
+        .padding(14.0)
+        .gap(16.0)
+        .items_center()
         .child(
             row()
-                .w_full()
-                .items_baseline()
-                .justify_between()
-                .child(heading("Summoner spells", p))
-                .children(result.map(|duo| {
-                    row()
-                        .gap(8.0)
-                        .items_baseline()
-                        .child(text(wpa(duo.wpa)).font(ty::NUM).color(wpa_color(duo.wpa, p)))
-                        .child(text(format!("in {} games", games(duo.games))).font(ty::NUM_SMALL).color(p.faint))
-                })),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(20.0)
+                .gap(4.0)
                 .items_center()
+                .shrink_by(0.0)
+                .children(picked.map(|id| spell_or_blank(c, id, 40.0)))
                 .child(
-                    row()
-                        .gap(6.0)
-                        .items_center()
-                        .shrink_by(0.0)
-                        .children(picked.map(|id| spell_or_blank(c, id, 36.0)))
-                        .children(full.then(|| {
-                            icon_button("spell-swap", &icons::SHUFFLE, "Swap which key each spell is on", p, swap_spells)
-                        })),
-                )
-                .child(row().flex_wrap().gap(3.0).shrink().children(options)),
+                    icon_button("spell-swap", &icons::SHUFFLE, "Swap which key each spell is on", p, swap_spells)
+                        .disabled(!full)
+                        .opacity(if full { 1.0 } else { 0.45 }),
+                ),
         )
+        .child(el().size(1.0, 40.0).shrink_by(0.0).fill(p.line))
+        .child(row().flex_wrap().gap(8.0).shrink().children(options));
+    module(module_head("Summoner spells", "", stats, p), body, p)
 }
 
-fn runes_panel(c: &Ctx, page: &RunePage) -> El {
+fn rune_modules(c: &Ctx, page: &RunePage) -> Vec<El> {
     let p = &c.p;
-    let left = page.remaining();
-    let status = if left == 0 { "Ready to import".into() } else { format!("{left} left to pick") };
-    let out = panel(p).gap(14.0).child(
-        row()
-            .w_full()
-            .items_baseline()
-            .justify_between()
-            .child(heading("Runes", p))
-            .child(text(status).font(ty::LABEL).color(p.muted)),
-    );
     let Some(dd) = &c.s.dd else {
-        return out.child(text("Runes are still loading.").font(ty::BODY).color(p.muted));
+        return vec![text("Runes are still loading.").font(ty::BODY).color(p.muted)];
     };
 
-    let primary = tree_row(c, &dd.rune_trees, page.primary, None, "primary", |page, id| page.set_primary(id));
-    let secondary = tree_row(c, &dd.rune_trees, page.secondary, page.primary, "secondary", |page, id| {
-        page.set_secondary(id);
-    });
-    let mut main_rows = col().w_full().gap(8.0);
+    let mut main_rows = col().w_full().pt(6.0);
     if let Some(tree) = page.primary.and_then(|id| dd.tree(id)) {
+        let accent = tree_colors(tree.id).accent;
         for (i, runes) in tree.rows.iter().enumerate() {
-            let size = if i == 0 { 38.0 } else { 30.0 };
             let options = runes.iter().map(|r| (r.id, r.icon.as_str(), r.name.as_str()));
             let picked = page.main.get(i).copied().flatten();
-            main_rows = main_rows.child(rune_row(c, options, picked, picked.is_none(), size, |id| {
+            let rail = Rail { first: i == 0, last: i + 1 == tree.rows.len(), color: accent, ring: accent };
+            let size = if i == 0 { KEYSTONE } else { RUNE };
+            main_rows = main_rows.child(rune_row(c, options, picked, picked.is_none(), size, rail, |id| {
                 move |s: &mut State| edit_runes(s, |page, trees| page.pick_main(trees, id))
             }));
         }
     }
-    let mut minor_rows = col().w_full().gap(6.0);
+    let mut minor_rows = col().w_full().pt(6.0);
     if let Some(tree) = page.secondary.and_then(|id| dd.tree(id)) {
-        for runes in tree.rows.iter().skip(1) {
+        let accent = tree_colors(tree.id).accent;
+        for (i, runes) in tree.rows.iter().enumerate().skip(1) {
             let options = runes.iter().map(|r| (r.id, r.icon.as_str(), r.name.as_str()));
             let picked = page.minor.into_iter().flatten().find(|id| runes.iter().any(|r| r.id == *id));
             let open = picked.is_none() && page.minor.contains(&None);
-            minor_rows = minor_rows.child(rune_row(c, options, picked, open, 30.0, |id| {
+            let rail = Rail { first: i == 1, last: i + 1 == tree.rows.len(), color: accent, ring: accent };
+            minor_rows = minor_rows.child(rune_row(c, options, picked, open, RUNE, rail, |id| {
                 move |s: &mut State| edit_runes(s, |page, trees| page.pick_minor(trees, id))
             }));
         }
     }
-    let mut shard_rows = col().w_full().pt(14.0).gap(4.0).border_sides([1.0, 0.0, 0.0, 0.0], p.line);
+    let mut shard_rows = col().w_full().px(12.0).py(8.0);
     for (row, ids) in SHARD_ROWS.iter().enumerate() {
         let shards = ids.map(|id| (id, dd.rune_icon(id), dd.rune_name(id)));
         let options = shards.iter().map(|(id, icon, name)| (*id, icon.as_str(), name.as_str()));
         let picked = page.shards[row];
+        let rail = Rail { first: row == 0, last: row + 1 == SHARD_ROWS.len(), color: p.faint, ring: p.text };
         shard_rows = shard_rows.child(
-            rune_row(c, options, picked, picked.is_none(), 22.0, |id| {
+            rune_row(c, options, picked, picked.is_none(), SHARD, rail, |id| {
                 move |s: &mut State| edit_runes(s, |page, _| page.pick_shard(row, id))
             })
             .key(format!("shards-{row}")),
         );
     }
-    out.child(primary)
-        .children(page.primary.is_some().then_some(main_rows))
-        .child(col().w_full().pt(14.0).border_sides([1.0, 0.0, 0.0, 0.0], p.line).child(secondary))
-        .children(page.secondary.is_some().then_some(minor_rows))
-        .child(shard_rows)
+    let primary = tree_choices(c, &dd.rune_trees, page.primary, None, "primary", |page, id| page.set_primary(id));
+    let secondary = tree_choices(c, &dd.rune_trees, page.secondary, page.primary, "secondary", |page, id| {
+        page.set_secondary(id);
+    });
+    let tree_module = |id: Option<i64>, place: &str, choices: El, rows: El| {
+        let body = col().w_full().px(12.0).child(choices).children(id.is_some().then_some(rows.pb(8.0)));
+        module(tree_head(c, id.and_then(|id| dd.tree(id)), place), body, p)
+    };
+    vec![
+        tree_module(page.primary, "Primary", primary, main_rows),
+        tree_module(page.secondary, "Secondary", secondary, minor_rows),
+        module(module_head("Shards", "", None, p), shard_rows, p),
+    ]
+}
+
+/// The band over a rune tree, in the tree's own colours once it is chosen.
+fn tree_head(c: &Ctx, tree: Option<&RuneTree>, place: &str) -> El {
+    let p = &c.p;
+    let Some(tree) = tree else {
+        return module_head(&format!("{place} tree"), "Pick one", None, p);
+    };
+    let colors = tree_colors(tree.id);
+    let head = row()
+        .w_full()
+        .h(42.0)
+        .shrink_by(0.0)
+        .px(12.0)
+        .gap(10.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(
+            el().size(26.0, 26.0)
+                .shrink_by(0.0)
+                .radius(13.0)
+                .center()
+                .fill(p.bg)
+                .border(1.0, colors.accent)
+                .child(c.rune(&tree.icon, &tree.name, 16.0)),
+        )
+        .child(text(&tree.name).font(ty::BODY_STRONG).color(colors.text).truncate().grow(1.0).shrink())
+        .child(tag(place, colors.accent));
+    tinted(head, colors.accent, 0.24, colors.ground)
 }
 
 /// Every tree as an icon, without the one the other half of the page already uses.
-fn tree_row(
+fn tree_choices(
     c: &Ctx,
     trees: &[RuneTree],
     picked: Option<i64>,
@@ -1645,69 +1695,93 @@ fn tree_row(
     group: &str,
     pick: fn(&mut RunePage, i64),
 ) -> El {
+    const SIZE: f32 = 30.0;
     let p = &c.p;
-    let name = trees.iter().find(|t| Some(t.id) == picked).map(|t| t.name.as_str());
     let icons = trees.iter().filter(|t| Some(t.id) != taken).map(|t| {
         let (id, on) = (t.id, Some(t.id) == picked);
         let icon = c.rune(&t.icon, &t.name, 20.0);
-        pressable(el().key(format!("{group}-{id}")).size(34.0, 34.0).radius(10.0).center(), p, move |s: &mut State| {
-            edit_runes(s, |page, _| pick(page, id));
-        })
+        let cell = pressable(
+            el().key(format!("{group}-{id}")).size(SIZE, SIZE).radius(SIZE / 2.0).center(),
+            p,
+            move |s: &mut State| edit_runes(s, |page, _| pick(page, id)),
+        )
         .checked(on)
         .label(&t.name)
-        .help(&t.name)
-        .fill(if on { p.raised } else { Color::TRANSPARENT })
-        .child(if on || picked.is_none() { icon } else { icon.grayscale(1.0).opacity(0.5) })
+        .help(&t.name);
+        let cell = if on { cell.border(1.0, tree_colors(id).accent) } else { cell };
+        cell.child(if on || picked.is_none() { icon } else { icon.opacity(0.5) })
     });
-    let hint = if taken.is_some() { "Second tree" } else { "Main tree" };
     row()
         .w_full()
-        .gap(10.0)
+        .h(50.0)
+        .justify_center()
+        .gap(14.0)
         .items_center()
-        .child(row().w(186.0).shrink_by(0.0).gap(3.0).items_center().children(icons))
-        .child(match name {
-            Some(name) => text(name).font(ty::HEADING).color(p.text).truncate().shrink(),
-            None => text(hint).font(ty::LABEL).color(p.muted).truncate().shrink(),
-        })
+        // Divides them from the tree's runes, once there are some.
+        .border_sides([0.0, 0.0, if picked.is_some() { 1.0 } else { 0.0 }, 0.0], p.line)
+        .children(icons)
 }
 
-/// One row of the page: the chosen rune lit and named. `open` rows still need a choice, so their
-/// runes stay in colour.
+/// How far a tree has been filled in: a line down its side with a mark for each row.
+struct Rail {
+    first: bool,
+    last: bool,
+    color: Color,
+    /// Around the rune picked beside it.
+    ring: Color,
+}
+
+impl Rail {
+    /// The part beside one row `h` tall. The mark fills once that row has its rune.
+    fn part(&self, h: f32, picked: bool, p: &Palette) -> El {
+        const W: f32 = 20.0;
+        const MARK: f32 = 7.0;
+        let reach = |end: bool| Some(if end { h / 2.0 } else { 0.0 });
+        let line = el()
+            .pin(Some(MARK / 2.0 - 0.5), reach(self.first), None, reach(self.last))
+            .w(1.0)
+            .fill(self.color.alpha(0.6));
+        let mark = el().absolute(0.0, (h - MARK) / 2.0).size(MARK, MARK).radius(MARK / 2.0);
+        let mark = if picked { mark.fill(self.color) } else { mark.fill(p.panel).border(1.5, self.color) };
+        el().size(W, h).shrink_by(0.0).child(line).child(mark)
+    }
+}
+
+/// One row of the page: the chosen rune ringed and the others grey. `open` rows still need a
+/// choice, so their runes stay in colour.
 fn rune_row<'a, F: Fn(&mut State) + 'static>(
     c: &Ctx,
     options: impl Iterator<Item = (i64, &'a str, &'a str)>,
     picked: Option<i64>,
     open: bool,
     size: f32,
+    rail: Rail,
     pick: impl Fn(i64) -> F,
 ) -> El {
     let p = &c.p;
-    // Wide enough for the trees with four keystones, so every row's text lines up.
-    let mut icons = row().gap(if size > 30.0 { 3.0 } else { 6.0 }).items_center().w(186.0).shrink_by(0.0);
-    let mut chosen = None;
-    for (id, icon, name) in options {
+    let ringed = size + 2.0 * (RING_GAP + RING);
+    let h = ringed + 9.0;
+    let icons = options.map(|(id, icon, name)| {
         let on = picked == Some(id);
-        let art = c.rune(icon, name, size);
+        let spare = !on && !open;
+        let art = c.greyed(if spare { 100 } else { 0 }).rune(icon, name, size).opacity(if spare { 0.45 } else { 1.0 });
         let cell = pressable(
-            el().key(format!("rune-{id}")).size(size + 6.0, size + 6.0).radius(size).center(),
+            el().key(format!("rune-{id}")).size(ringed, ringed).shrink_by(0.0).radius(ringed / 2.0).center(),
             p,
             pick(id),
         )
         .checked(on)
         .label(name)
         .help(name);
-        icons = icons.child(if on {
-            chosen = Some(name);
-            cell.fill(p.raised).border(1.5, p.tint).child(art)
-        } else if open {
-            cell.child(art.opacity(0.85))
-        } else {
-            cell.child(art.grayscale(1.0).opacity(0.42))
-        });
-    }
-    row().w_full().gap(10.0).items_center().child(icons).children(chosen.map(|name| {
-        text(name).font(ty::LABEL).color(p.text).truncate().help_when_truncated(name).grow(1.0).shrink()
-    }))
+        let cell = if on { cell.border(RING, rail.ring) } else { cell };
+        el().grow(1.0).min_w(0.0).center().child(cell.child(art))
+    });
+    row()
+        .w_full()
+        .h(h)
+        .items_center()
+        .child(rail.part(h, picked.is_some(), p))
+        .child(row().grow(1.0).min_w(0.0).items_center().children(icons))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1717,14 +1791,14 @@ fn rune_row<'a, F: Fn(&mut State) + 'static>(
 fn leave_dialog(c: &Ctx) -> El {
     let p = &c.p;
     let content = col()
-        .padding(26.0)
+        .padding(24.0)
         .gap(8.0)
-        .child(text("Keep your changes?").font(ty::TITLE).color(p.text))
+        .child(text("Keep your changes?").font(ty::SECTION).color(p.text))
         .child(text("Discarding them can't be undone.").font(ty::BODY).color(p.muted).wrap())
         .child(
             row()
                 .w_full()
-                .pt(14.0)
+                .pt(16.0)
                 .gap(8.0)
                 .justify_end()
                 .child(button("leave-discard", None, "Discard", p, discard_draft))
@@ -1741,6 +1815,10 @@ fn to_champ(meta: &ChampMeta) -> Champ {
     Champ { id: meta.id, name: meta.name.clone(), key: meta.key.clone() }
 }
 
+fn close_chooser(s: &mut State) {
+    s.saved.chooser = None;
+}
+
 /// Champion search for the editor. It works like the main picker, which always opens a build page.
 fn chooser_dialog(c: &Ctx, chooser: &Chooser) -> El {
     let (s, p) = (c.s, &c.p);
@@ -1748,74 +1826,49 @@ fn chooser_dialog(c: &Ctx, chooser: &Chooser) -> El {
     let cursor = chooser.cursor.min(found.len().saturating_sub(1));
     let prompt = match chooser.purpose {
         Purpose::NewBuild => "Who is this build for?",
-        Purpose::Champion => "Find a champion",
+        Purpose::Champion => "Search a champion",
         Purpose::Matchup => "Who is it against?",
     };
-    let search = row()
-        .w_full()
-        .h(60.0)
-        .px(22.0)
-        .gap(12.0)
-        .items_center()
-        .child(ui_icon_el(&icons::SEARCH, 18.0, p.muted))
-        .child(
-            text_input(&chooser.search, ty::HEADING)
-                .key("chooser-search")
-                .label("Search champions")
-                .placeholder(prompt, p.faint)
-                .single_line()
-                .color(p.text)
-                .grow(1.0)
-                .shrink()
-                .autofocus()
-                .on_edit_opt(chooser_field)
-                .on_input_change(|s: &mut State, _| {
-                    if let Some(chooser) = &mut s.saved.chooser {
-                        chooser.cursor = 0;
+    let input = text_input(&chooser.search, picker::SEARCH)
+        .key("chooser-search")
+        .placeholder(prompt, p.faint)
+        .single_line()
+        .on_edit_opt(chooser_field)
+        .on_input_change(|s: &mut State, _| point_chooser(s, 0))
+        .on_input_key(chooser_key);
+    let mut results = picker::results("chooser-results");
+    if found.is_empty() {
+        results = results.child(picker::no_results(c));
+    }
+    for (i, meta) in found.iter().enumerate() {
+        let champion = to_champ(meta);
+        let row = picker::champion_row(c, meta, i == cursor).key(format!("choose-{}", meta.key));
+        results = results.child(
+            pressable(row, p, move |s: &mut State| choose(s, champion.clone()))
+                .press_scale(1.0)
+                .hover(Color::TRANSPARENT)
+                .label(&meta.name)
+                .on_pointer_move_local(move |s: &mut State, _, tx| {
+                    if cursor == i {
+                        tx.live_only();
+                    } else {
+                        point_chooser(s, i);
+                        tx.instant();
                     }
-                })
-                .on_input_key(chooser_key),
-        )
-        .child(text("Esc").font(ty::LABEL).color(p.faint));
-    let results = if found.is_empty() {
-        let message = if s.dd.is_none() { "Champions are still loading." } else { "No champion by that name." };
-        el().w_full().py(80.0).center().child(text(message).font(ty::BODY).color(p.muted))
-    } else {
-        el().w_full().equal_columns(CHOOSER_COLUMNS).gap(4.0).children(found.iter().enumerate().map(|(i, meta)| {
-            let on = i == cursor;
-            let champion = to_champ(meta);
-            pressable(
-                col()
-                    .key(format!("choose-{}", meta.key))
-                    .w_full()
-                    .min_w(0.0)
-                    .py(9.0)
-                    .gap(7.0)
-                    .items_center()
-                    .radius(14.0)
-                    .fill(if on { Color::srgba(0xFFFFFF17) } else { Color::TRANSPARENT }),
-                p,
-                move |s: &mut State| choose(s, champion.clone()),
-            )
-            .label(&meta.name)
-            .child(c.portrait(&meta.key, &meta.name, 54.0))
-            .child(text(&meta.name).font(ty::SMALL).color(if on { p.text } else { p.muted }).truncate())
-        }))
-    };
-    let content = col()
-        .h_full()
-        .max_h(580.0)
-        .child(search)
-        .child(el().w_full().h(1.0).fill(p.line))
-        .child(
-            scroller("chooser-results", results)
-                .grow(1.0)
-                .min_h(0.0)
-                .px(16.0)
-                .py(12.0)
-                .scroll_edge_fade(20.0),
+                }),
         );
-    dialog("saved-chooser", 820.0, p, |s| s.saved.chooser = None, content)
+    }
+    let content = col()
+        .max_h(c.h * 0.92 - 24.0)
+        .child(picker::search_field(input, "close-chooser", p, close_chooser))
+        .child(results);
+    dialog_near_top("saved-chooser", 560.0, c.h, p, close_chooser, content)
+}
+
+fn point_chooser(s: &mut State, to: usize) {
+    if let Some(chooser) = &mut s.saved.chooser {
+        chooser.cursor = to;
+    }
 }
 
 fn chooser_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1823,13 +1876,9 @@ fn chooser_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let found = found(s, chooser);
     let Some(last) = found.len().checked_sub(1) else { return false };
     let at = chooser.cursor.min(last);
-    // Left and right belong to the caret until there is nothing left to edit.
-    let empty = chooser.search.text.is_empty();
     let to = match ev.key {
-        Key::Down => (at + CHOOSER_COLUMNS).min(last),
-        Key::Up => at.saturating_sub(CHOOSER_COLUMNS),
-        Key::Right if empty => (at + 1).min(last),
-        Key::Left if empty => at.saturating_sub(1),
+        Key::Down => (at + 1).min(last),
+        Key::Up => at.saturating_sub(1),
         Key::Enter => {
             let champion = to_champ(found[at]);
             tx.instant();
@@ -1839,9 +1888,7 @@ fn chooser_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     };
     let key = format!("choose-{}", found[to].key);
-    if let Some(chooser) = &mut s.saved.chooser {
-        chooser.cursor = to;
-    }
+    point_chooser(s, to);
     tx.instant();
     tx.scroll_into_view(key);
     true
@@ -2052,13 +2099,5 @@ mod tests {
         assert_eq!(shown(&s), 3);
         restore(&mut s, 1);
         assert_eq!((shown(&s), s.saved.library.live().count()), (4, 4));
-    }
-
-    #[test]
-    fn icons_pass_the_svg_checks() {
-        for icon in [&BACK, &FORWARD, &PLUS, &COPY, &TRASH, &CHART] {
-            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{}</svg>"#, icon.body);
-            assert!(rune::admit_icon_svg(&svg).is_ok(), "{}", icon.name);
-        }
     }
 }

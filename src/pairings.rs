@@ -45,7 +45,7 @@ pub struct Pairings {
 pub type PairingBook = HashMap<(i64, Role), Pairings>;
 
 pub fn fetch_lanes(dd: &DDragonData, rank: RankBracket, scope: PatchScope, auth: &Account) -> Result<Vec<LaneStat>, String> {
-    Ok(parse_lanes(&tier_rows(dd, Role::All, rank, scope, auth)?))
+    Ok(parse_lanes(&tier_rows(dd, rank, scope, auth)?))
 }
 
 pub fn parse_lanes(rows: &[Value]) -> Vec<LaneStat> {

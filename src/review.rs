@@ -133,6 +133,12 @@ pub struct Line {
     pub gold: i64,
     pub damage: i64,
     pub items: Vec<i64>,
+    /// These are 0 when the source doesn't say.
+    pub trinket: i64,
+    pub level: i64,
+    pub spells: [i64; 2],
+    pub keystone: i64,
+    pub secondary_tree: i64,
 }
 
 impl Line {
@@ -286,11 +292,18 @@ fn numbered_items(v: &Value) -> Vec<i64> {
 pub struct Player {
     /// `Name#TAG`.
     pub riot_id: String,
+    pub icon: i64,
+    pub level: i64,
     puuid: String,
 }
 
 fn parse_profile(v: &Value) -> Player {
-    Player { riot_id: riot_id(v), puuid: string(&v["puuid"]) }
+    Player {
+        riot_id: riot_id(v),
+        icon: int(&v["profileIconId"]),
+        level: int(&v["summonerLevel"]),
+        puuid: string(&v["puuid"]),
+    }
 }
 
 fn riot_id(v: &Value) -> String {
@@ -362,6 +375,11 @@ fn client_line(p: &Value) -> Line {
         gold: int(&s["goldEarned"]),
         damage: int(&s["totalDamageDealtToChampions"]),
         items: numbered_items(s),
+        trinket: int(&s["item6"]),
+        level: int(&s["champLevel"]),
+        spells: [int(&p["spell1Id"]), int(&p["spell2Id"])],
+        keystone: int(&s["perk0"]),
+        secondary_tree: int(&s["perkSubStyle"]),
         ..Line::default()
     }
 }
@@ -567,6 +585,8 @@ fn rival(team: i64) -> i64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Linked {
     pub riot_id: String,
+    pub icon: i64,
+    pub level: i64,
     puuid: String,
 }
 
@@ -591,7 +611,12 @@ pub fn parse_linked(rows: &Value) -> Vec<Linked> {
     array(rows)
         .iter()
         .filter(|r| r["freeTierSummoner"] != true)
-        .map(|r| Linked { riot_id: riot_id(r), puuid: string(&r["puuid"]) })
+        .map(|r| Linked {
+            riot_id: riot_id(r),
+            icon: int(&r["profileIconId"]),
+            level: int(&r["summonerLevel"]),
+            puuid: string(&r["puuid"]),
+        })
         .collect()
 }
 
@@ -647,6 +672,11 @@ pub fn parse_preview(v: &Value, id: &str) -> Option<GameRow> {
             assists: int(&p["assists"]),
             cs: int(&p["creepScore"]),
             items: numbered_items(p),
+            trinket: int(&p["item6"]),
+            level: int(&p["champLevel"]),
+            spells: [int(&p["summoner1Id"]), int(&p["summoner2Id"])],
+            keystone: int(&p["keystone"]),
+            secondary_tree: int(&p["secondaryTree"]),
             ..Line::default()
         },
         opponent: v["opponentChampionId"].as_i64().filter(|&id| id > 0),
@@ -723,6 +753,7 @@ pub fn parse_analysis(v: &Value) -> Option<Analysis> {
                 gold: int(&p["gold"]),
                 damage: int(&p["totalDamageDoneToChampions"]),
                 items: inventory(p),
+                ..Line::default()
             }
         })
         .collect();
@@ -1343,7 +1374,7 @@ pub mod sample {
     }
 
     pub fn player() -> Player {
-        Player { riot_id: "Example#EUNE".into(), puuid: String::new() }
+        Player { riot_id: "Example#EUNE".into(), icon: 4568, level: 214, puuid: String::new() }
     }
 
     /// Recorded Coachless previews with the player's identifiers removed.
@@ -1414,6 +1445,14 @@ mod tests {
             ]
         );
         assert_eq!((rows[0].me.cs, rows[0].ended), (212, 1_795_001_800_000));
+        assert_eq!((rows[2].me.spells, rows[2].me.trinket), ([4, 32], 3340));
+    }
+
+    #[test]
+    fn a_preview_brings_the_players_loadout() {
+        let me = &sample::history()[0].me;
+        assert_eq!((me.level, me.spells, me.trinket), (20, [4, 14], 3364));
+        assert_eq!((me.keystone, me.secondary_tree), (8230, 8400));
     }
 
     #[test]
@@ -1464,11 +1503,12 @@ mod tests {
     fn demo_accounts_are_never_treated_as_the_players_own() {
         let rows = json!([
             { "gameName": "Somebody", "tagLine": "EUW", "puuid": "x", "freeTierSummoner": true },
-            { "gameName": "Example", "tagLine": "EUNE", "puuid": "y", "freeTierSummoner": false },
+            { "gameName": "Example", "tagLine": "EUNE", "puuid": "y", "freeTierSummoner": false, "profileIconId": 29, "summonerLevel": 214 },
         ]);
         let linked = parse_linked(&rows);
         assert_eq!(linked.len(), 1);
-        assert!(linked[0].is(&Player { riot_id: "example#eune".into(), puuid: "other".into() }));
+        assert_eq!((linked[0].icon, linked[0].level), (29, 214));
+        assert!(linked[0].is(&Player { riot_id: "example#eune".into(), icon: 0, level: 0, puuid: "other".into() }));
     }
 
     #[test]

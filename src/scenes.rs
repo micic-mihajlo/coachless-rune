@@ -1,19 +1,25 @@
 //! Named states for headless snapshots, built from recorded Coachless and Riot responses.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rune::TextEdit;
 
 use crate::account::Account;
-use crate::api::{parse_builds, parse_metadata, parse_slot, parse_tier_list};
+use crate::api::{
+    busier_roles, keystone_stats, parse_builds, parse_metadata, parse_slot, parse_tier_list, spell_stats,
+};
 use crate::coachless::{BuildReport, DDragonData, FunBuildEntry, Pro, RecommendedBuild, Role, Slot};
+use crate::explore::{parse_keystones, parse_spells};
 use crate::recent::remember;
-use crate::ui::{self, Load, Menu, PickerMode, SignIn, State, Tab, open_picker, toggle_compare};
+use crate::ui::{self, Load, PickerMode, SignIn, State, Tab, open_filters, open_picker, toggle_compare};
 
 pub const ALL: &[(&str, fn(&mut State))] = &[
     ("home", home),
+    ("tour", tour),
     ("demo", builds),
+    ("builds", several_builds),
     ("matchup", matchup),
     ("pro", pro),
     ("compare", compare),
@@ -22,10 +28,11 @@ pub const ALL: &[(&str, fn(&mut State))] = &[
     ("lcu", champ_select),
     ("standby", standby),
     ("picker", picker),
-    ("patches", patches),
+    ("filters", filters),
     ("sign-in", sign_in),
     ("account", account),
     ("no-champion", no_champion),
+    ("rare", rare_pick),
     ("empty", empty_role),
     ("error", error),
     ("matchups", ui::matchups::scene),
@@ -56,6 +63,7 @@ pub fn fixture(name: &str) -> Value {
         "kogmaw_bot" => include_str!("fixtures/kogmaw_bot.json"),
         "jax_top" => include_str!("fixtures/jax_top.json"),
         "tierlist" => include_str!("fixtures/tierlist.json"),
+        "zilean_top" => include_str!("fixtures/zilean_top.json"),
         _ => panic!("no fixture named {name}"),
     };
     serde_json::from_str(raw).expect("fixture is valid JSON")
@@ -103,6 +111,7 @@ pub fn jax_report() -> BuildReport {
 
 pub fn base(s: &mut State, tab: Tab) {
     s.is_scene = true;
+    s.slow = true;
     s.build_load = Load::Idle;
     s.tab = tab;
     s.dd = Some(Arc::new(demo_metadata()));
@@ -118,6 +127,9 @@ pub fn show(s: &mut State, report: BuildReport) {
 fn home(s: &mut State) {
     tier_list(s);
     s.tab = Tab::Home;
+    // Still open behind it, so a script can search for Jax and land on his build.
+    show(s, jax_report());
+    ui::explore::keep_highlights(s);
     for (name, key, role) in [
         ("Thresh", "Thresh", Role::Support),
         ("Lee Sin", "LeeSin", Role::Jungle),
@@ -129,13 +141,44 @@ fn home(s: &mut State) {
     }
 }
 
+/// Home, with what was recorded behind the other pages too. For looking around in a window without
+/// asking Coachless anything.
+fn tour(s: &mut State) {
+    let pages: [fn(&mut State); 7] = [
+        ui::review::scene_history,
+        ui::saved::scene_list,
+        ui::explore::scene_spells,
+        ui::explore::scene_runes,
+        ui::explore::scene_items,
+        ui::proplay::scene_leaderboard,
+        ui::proplay::scene_worlds,
+    ];
+    // Each page only names the items it shows itself.
+    let mut items = HashMap::new();
+    for page in pages {
+        page(s);
+        items.extend(s.dd.iter().flat_map(|dd| dd.items_by_id.clone()));
+    }
+    home(s);
+    if let Some(dd) = &mut s.dd {
+        Arc::make_mut(dd).items_by_id.extend(items);
+    }
+}
+
 fn no_champion(s: &mut State) {
     base(s, Tab::Builds);
 }
 
 pub fn builds(s: &mut State) {
-    base(s, Tab::Builds);
+    tier_list(s);
+    s.tab = Tab::Builds;
     show(s, report("kogmaw_bot", "Kog'Maw", Role::Bot));
+}
+
+/// A champion with a build for every taste.
+fn several_builds(s: &mut State) {
+    builds(s);
+    show(s, jax_report());
 }
 
 fn matchup(s: &mut State) {
@@ -158,8 +201,7 @@ fn pro(s: &mut State) {
 }
 
 fn compare(s: &mut State) {
-    base(s, Tab::Builds);
-    show(s, jax_report());
+    several_builds(s);
     toggle_compare(s);
 }
 
@@ -242,9 +284,9 @@ fn picker(s: &mut State) {
     open_picker(s, PickerMode::Champion);
 }
 
-fn patches(s: &mut State) {
+fn filters(s: &mut State) {
     builds(s);
-    s.menu = Some(Menu::Patch);
+    open_filters(s);
 }
 
 fn sign_in(s: &mut State) {
@@ -259,6 +301,42 @@ fn account(s: &mut State) {
     home(s);
     s.account_open = true;
     s.account = Account::preview("you@example.com", true);
+}
+
+/// Played too little for Coachless to recommend a build, so only the numbers for each choice show.
+fn rare_pick(s: &mut State) {
+    builds(s);
+    let v = fixture("zilean_top");
+    let mut dd = demo_metadata();
+    let names: HashMap<i64, String> = serde_json::from_value(v["names"].clone()).expect("fixture has item names");
+    dd.items_by_id.extend(names);
+    let slots = [
+        (Slot::Starter, "starter"),
+        (Slot::Boots, "boots"),
+        (Slot::First, "first"),
+        (Slot::Second, "second"),
+        (Slot::Third, "third"),
+        (Slot::Late, "late"),
+    ];
+    let (id, champion) = dd.resolve_champion("Zilean").expect("fixture champion exists");
+    let report = BuildReport {
+        champion,
+        champion_key: dd.champ_key(id),
+        champion_title: dd.champ_title(id),
+        patch: "16.24".into(),
+        rank: "Emerald+".into(),
+        slots: slots
+            .map(|(slot, key)| parse_slot(&dd, slot, &v["slots"][key]))
+            .into_iter()
+            .filter(|s| !s.items.is_empty())
+            .collect(),
+        keystones: keystone_stats(&dd, parse_keystones(&v["keystones"])),
+        spells: spell_stats(&dd, parse_spells(&v["spells"], false)),
+        available_roles: busier_roles(crate::api::array(&fixture("tierlist")), id, Role::Top),
+        ..parse_builds(&dd, &Value::Null)
+    };
+    show(s, report);
+    s.dd = Some(Arc::new(dd));
 }
 
 fn empty_role(s: &mut State) {

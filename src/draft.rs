@@ -123,6 +123,12 @@ pub struct Advice {
     pub current: Option<Suggestion>,
 }
 
+/// What a champion costs the player over many drafts, which is what bans are ordered by: how often
+/// it shows up, times how far above even it wins.
+pub fn threat(ban: &Suggestion, stat: &LaneStat) -> f64 {
+    presence(stat) * (ban.winrate - 50.0)
+}
+
 /// Pairings worth loading next for this draft, most useful first, without ones already in `book`.
 /// Matchups only exist within a lane, so enemies are only wanted in the player's own role.
 pub fn wanted(lcu: &LcuState, role: Role, lanes: &[LaneStat], book: &PairingBook) -> Vec<(i64, Role)> {
@@ -541,7 +547,7 @@ impl<'a> Board<'a> {
                     });
                 }
                 let ban = estimate(l.champion_id, self.role, Some(l), effects, None);
-                let cost = presence(l) * (ban.winrate - 50.0);
+                let cost = threat(&ban, l);
                 (cost > 0.0).then_some((cost, ban))
             })
             .collect();

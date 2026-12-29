@@ -2,9 +2,10 @@
 
 use rune::{Color, El, Icon, TextEdit, Tx, col, el, row, text, text_input};
 
+use super::chrome::checkbox;
 use super::parts::Ctx;
 use super::picker::dialog;
-use super::theme::{Palette, button, icon_button, pressable, primary_button, ty};
+use super::theme::{CONTROL_H, Palette, accent_button, button, heading, icon_button, pressable, primary_button, ty};
 use super::{SignIn, State, close_account, sign_in, sign_out};
 use crate::assets::{icons, ui_icon_el};
 
@@ -15,15 +16,20 @@ pub fn view(c: &Ctx) -> El {
         Some(email) => signed_in(c, email),
         None => form(c),
     };
-    dialog("account", 420.0, &c.p, close_account, content.padding(26.0))
+    dialog("account", 420.0, &c.p, close_account, content)
 }
 
 fn header(title: &str, p: &Palette) -> El {
     row()
         .w_full()
+        .h(62.0)
+        .shrink_by(0.0)
+        .pl(24.0)
+        .pr(12.0)
         .items_center()
         .justify_between()
-        .child(text(title).font(ty::TITLE).color(p.text))
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(heading(title, p))
         .child(icon_button("close-account", &icons::CLOSE, "Close", p, close_account))
 }
 
@@ -37,21 +43,14 @@ fn form(c: &Ctx) -> El {
     .hover(Color::TRANSPARENT)
     .press_scale(1.0)
     .checked(s.remember)
-    .child(
-        el().size(18.0, 18.0)
-            .radius(5.0)
-            .center()
-            .fill(if s.remember { p.text } else { Color::srgba(0xFFFFFF0D) })
-            .border(1.0, if s.remember { p.text } else { p.faint })
-            .children(s.remember.then(|| ui_icon_el(&icons::CHECK, 12.0, p.ink))),
-    )
+    .child(checkbox(c, s.remember))
     .child(text("Keep me signed in").font(ty::LABEL).color(p.text));
 
     let mut out = col()
-        .gap(18.0)
-        .child(header("Sign in to Coachless", p))
+        .padding(24.0)
+        .gap(16.0)
         .child(
-            text("With Coachless Pro you get matchup stats, skill orders and combined patches.")
+            text("With Coachless Premium you get matchup stats, skill orders and combined patches.")
                 .font(ty::BODY)
                 .color(p.muted)
                 .wrap(),
@@ -64,15 +63,15 @@ fn form(c: &Ctx) -> El {
                 .items_center()
                 .justify_between()
                 .child(remember)
-                .child(link("forgot", "Forgot password?", "/login-area/reset-password", p)),
+                .child(link("forgot", "Forgot password?", "/login-area/reset-password", p).mr(-6.0)),
         );
     if let SignIn::Failed(why) = &s.sign_in {
         out = out.child(status(&icons::ALERT, p.bad, why, p));
     }
-    out.child(
+    let out = out.child(
         primary_button("sign-in", None, if checking { "Signing in" } else { "Sign in" }, p, sign_in)
             .w_full()
-            .h(42.0)
+            .h(CONTROL_H)
             .disabled(checking),
     )
     .child(
@@ -81,21 +80,22 @@ fn form(c: &Ctx) -> El {
             .items_center()
             .justify_between()
             .child(text("Your password is never saved.").font(ty::LABEL).color(p.faint))
-            .child(link("register", "Create account", "/login-area/register", p)),
-    )
+            .child(link("register", "Create account", "/login-area/register", p).mr(-6.0)),
+    );
+    col().child(header("Sign in to Coachless", p)).child(out)
 }
 
 fn signed_in(c: &Ctx, email: &str) -> El {
     let p = &c.p;
     let pro = c.s.account.has_pro();
     let plan = if pro {
-        status(&icons::CHECK, p.good, "Coachless Pro is on. Every stat is unlocked.", p)
+        status(&icons::CHECK, p.good, "Coachless Premium is on. Every stat is unlocked.", p)
     } else {
-        status(&icons::ALERT, p.muted, "This account doesn't have Pro, so Pro stats stay locked.", p)
+        status(&icons::ALERT, p.muted, "This account doesn't have Premium, so those stats stay locked.", p)
     };
-    col()
+    let body = col()
+        .padding(24.0)
         .gap(20.0)
-        .child(header("Your account", p))
         .child(
             row()
                 .w_full()
@@ -111,8 +111,13 @@ fn signed_in(c: &Ctx, email: &str) -> El {
                 .items_center()
                 .justify_between()
                 .child(button("sign-out", None, "Sign out", p, sign_out))
-                .children((!pro).then(|| link("plans", "See Pro plans", "/premium", p))),
-        )
+                .children((!pro).then(|| {
+                    accent_button("plans", Some(&icons::MARK), "See Premium", p, |s: &mut State, tx: &mut Tx| {
+                        visit(s, tx, "/premium");
+                    })
+                })),
+        );
+    col().child(header("Your account", p)).child(body)
 }
 
 /// The account's initial, here and in the titlebar.
@@ -122,8 +127,9 @@ pub fn avatar(email: &str, size: f32, p: &Palette) -> El {
         .shrink_by(0.0)
         .radius(size / 2.0)
         .center()
-        .fill(p.tint.alpha(0.24))
-        .child(text(initial).font(if size > 32.0 { ty::HEADING } else { ty::LABEL_STRONG }).color(p.text))
+        .fill(p.teal)
+        .border(1.0, p.good)
+        .child(text(initial).font(if size > 32.0 { ty::HEADING } else { ty::SMALL }).color(p.mint))
 }
 
 fn status(icon: &'static Icon, color: Color, message: &str, p: &Palette) -> El {
@@ -136,14 +142,20 @@ fn status(icon: &'static Icon, color: Color, message: &str, p: &Palette) -> El {
         .child(text(message).font(ty::BODY).color(p.text).wrap().shrink())
 }
 
-fn link(key: &str, label: &str, path: &'static str, p: &Palette) -> El {
-    pressable(row().key(key).h(28.0).px(6.0).items_center().radius(7.0), p, move |s: &mut State, tx: &mut Tx| {
-        if tx.open_url(&format!("{SITE}{path}")).is_err() {
-            s.say("Couldn't open your browser.", false);
-        }
+/// Opens a page of coachless.gg in the browser.
+pub fn visit(s: &mut State, tx: &mut Tx, path: &str) {
+    if tx.open_url(&format!("{SITE}{path}")).is_err() {
+        s.say("Couldn't open your browser.", false);
+    }
+}
+
+/// A teal link to a page of coachless.gg.
+pub fn link(key: &str, label: &str, path: &'static str, p: &Palette) -> El {
+    pressable(row().key(key).h(28.0).px(6.0).items_center().radius(8.0), p, move |s: &mut State, tx: &mut Tx| {
+        visit(s, tx, path);
     })
     .role("link")
-    .child(text(label).font(ty::LABEL_STRONG).color(p.muted))
+    .child(text(label).font(ty::LABEL_STRONG).color(p.good))
 }
 
 fn input(key: &str, edit: &TextEdit, p: &Palette, lens: fn(&mut State) -> &mut TextEdit) -> El {
@@ -162,16 +174,16 @@ fn field(label: &str, input: El, p: &Palette) -> El {
     col()
         .w_full()
         .gap(7.0)
-        .child(text(label).font(ty::LABEL_STRONG).color(p.text))
+        .child(text(label).font(ty::LABEL_STRONG).color(p.muted))
         .child(
             row()
                 .w_full()
-                .h(42.0)
-                .px(13.0)
+                .h(CONTROL_H)
+                .px(14.0)
                 .items_center()
                 .radius(12.0)
-                .fill(Color::srgba(0xFFFFFF0D))
-                .border(1.0, p.line)
+                .fill(p.bg)
+                .border(1.0, p.outline)
                 .child(input.label(label)),
         )
 }

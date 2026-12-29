@@ -6,13 +6,11 @@
 
 use std::cmp::Reverse;
 use std::thread;
-use std::time::Duration;
 
-use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::account::Account;
-use crate::api::{self, API, ApiError, OFFLINE, array, float, int, post, string};
+use crate::api::{self, ApiError, array, float, int, post, post_patiently, string};
 use crate::coachless::{DDragonData, PatchScope, RankBracket, Role};
 
 /// Coachless's ID for every role together.
@@ -23,16 +21,13 @@ pub const MIN_GAMES: i64 = 200;
 pub const COMMON_GAMES: i64 = 1000;
 /// A gain or loss smaller than this is noise.
 const NOTICEABLE: f64 = 0.1;
-/// Splitting one item over every champion takes Coachless anywhere from a moment to a minute.
-const PATIENCE: Duration = Duration::from_secs(40);
-const BUSY: &str = "Coachless is still working this out. Try again in a minute.";
 
 /// Whose games to count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Base {
     /// `None` for every champion.
     pub champion: Option<i64>,
-    /// Lane opponent. Needs Pro.
+    /// Lane opponent. Needs Premium.
     pub vs: Option<i64>,
     pub role: Role,
     pub rank: RankBracket,
@@ -422,28 +417,11 @@ impl Splits {
     }
 }
 
-/// [`post`] that waits longer than the client's own limit.
-fn post_patiently(path: &str, body: &Value, auth: &Account) -> Result<Value, ApiError> {
-    let token = auth.bearer(None).map_err(ApiError::Other)?;
-    let http = api::client().map_err(ApiError::Other)?;
-    let mut req = http.post(format!("{API}/{path}")).timeout(PATIENCE).json(body);
-    if let Some(token) = token {
-        req = req.bearer_auth(token);
-    }
-    match req.send() {
-        Ok(r) if r.status().is_success() => r.json().map_err(|_| ApiError::Other(BUSY.into())),
-        Ok(r) if r.status() == StatusCode::GATEWAY_TIMEOUT => Err(ApiError::Other(BUSY.into())),
-        // Refused tokens and other errors are sorted out in one place.
-        Ok(_) => post(path, body, auth),
-        Err(e) if e.is_timeout() => Err(ApiError::Other(BUSY.into())),
-        Err(_) => Err(ApiError::Other(OFFLINE.into())),
-    }
-}
-
+/// Splitting one item over every champion takes Coachless anywhere from a moment to a minute.
 pub fn fetch_splits(dd: &DDragonData, q: &ItemQuery, item: i64, auth: &Account) -> Result<Splits, ApiError> {
     let mut body = q.body(dd)?;
     body["itemId"] = json!(item);
-    post_patiently("ChampionWinprob/GetItemDetailed", &body, auth).map(|v| parse_splits(&v))
+    post_patiently("ChampionWinprob/GetItemDetailed", &body, auth).map(|v: Value| parse_splits(&v))
 }
 
 pub fn parse_splits(v: &Value) -> Splits {
@@ -543,7 +521,7 @@ pub fn parse_users(rows: &Value) -> Vec<User> {
         .collect()
 }
 
-fn join<T>(handle: thread::ScopedJoinHandle<'_, Result<T, ApiError>>) -> Result<T, ApiError> {
+pub fn join<T>(handle: thread::ScopedJoinHandle<'_, Result<T, ApiError>>) -> Result<T, ApiError> {
     handle
         .join()
         .unwrap_or_else(|_| Err(ApiError::Other("A background request failed.".into())))
@@ -807,7 +785,7 @@ pub struct Skills {
 
 /// `picks` are abilities the player already settled on, from level 1.
 ///
-/// These endpoints answer only Pro accounts. Their shape comes from the website's own code and
+/// These endpoints answer only Premium accounts. Their shape comes from the website's own code and
 /// hasn't been checked against a real answer.
 pub fn fetch_skills(dd: &DDragonData, base: &Base, picks: &[u8], auth: &Account) -> Result<Skills, ApiError> {
     let common = base.filters(dd)?;
@@ -952,7 +930,7 @@ pub fn fetch_highlights(
     auth: &Account,
 ) -> Result<Highlights, ApiError> {
     let (rows, roles) = thread::scope(|s| {
-        let roles = s.spawn(|| api::tier_rows(dd, Role::All, rank, scope, auth).map_err(ApiError::Other));
+        let roles = s.spawn(|| api::tier_rows(dd, rank, scope, auth).map_err(ApiError::Other));
         (api::fetch::<Value>("LandingPage/MetaHighlights", auth), join(roles))
     });
     // Without roles a champion still opens, just not always in its usual one.
